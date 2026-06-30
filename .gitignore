@@ -1,0 +1,8 @@
+.tmp/
+build/
+dist/
+dist.zip
+__pycache__/
+*.pyc
+LabNotebook.config.json
+LabData/

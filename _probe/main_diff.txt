@@ -1,0 +1,2088 @@
+diff --git a/lab_notebook/main.py b/lab_notebook/main.py
+index 099ab79..c0a61cf 100644
+--- a/lab_notebook/main.py
++++ b/lab_notebook/main.py
+@@ -5,6 +5,8 @@ import difflib
+ import hashlib
+ import json
+ import os
++import random
++import re
+ import sys
+ import tempfile
+ import traceback
+@@ -12,7 +14,7 @@ from datetime import datetime
+ from pathlib import Path
+ from typing import Any
+ 
+-from PySide6.QtCore import QMimeData, QObject, QDate, QThread, Qt, QTimer, QUrl, Signal, Slot
++from PySide6.QtCore import QEvent, QMimeData, QObject, QDate, QPoint, QRect, QSize, QThread, Qt, QTimer, QUrl, Signal, Slot
+ from PySide6.QtGui import (
+     QAction,
+     QColor,
+@@ -21,10 +23,15 @@ from PySide6.QtGui import (
+     QFont,
+     QImage,
+     QKeySequence,
++    QLinearGradient,
+     QMouseEvent,
++    QPainter,
+     QPixmap,
+     QPixmapCache,
++    QRadialGradient,
+     QShortcut,
++    QSyntaxHighlighter,
++    QTextCharFormat,
+     QTextDocument,
+ )
+ from PySide6.QtNetwork import QLocalServer, QLocalSocket
+@@ -41,18 +48,22 @@ from PySide6.QtWidgets import (
+     QFontComboBox,
+     QFormLayout,
+     QFrame,
++    QGraphicsDropShadowEffect,
++    QGraphicsOpacityEffect,
+     QGridLayout,
+     QGroupBox,
+     QHBoxLayout,
+     QHeaderView,
+     QInputDialog,
+     QLabel,
++    QLayout,
+     QLineEdit,
+     QListWidget,
+     QListWidgetItem,
+     QMainWindow,
+     QMenu,
+     QMessageBox,
++    QPlainTextEdit,
+     QPushButton,
+     QScrollArea,
+     QSizePolicy,
+@@ -62,6 +73,7 @@ from PySide6.QtWidgets import (
+     QSplitter,
+     QStackedWidget,
+     QStyle,
++    QStyledItemDelegate,
+     QSystemTrayIcon,
+     QTableWidget,
+     QTableWidgetItem,
+@@ -74,10 +86,17 @@ from PySide6.QtWidgets import (
+     QTreeWidgetItem,
+     QVBoxLayout,
+     QWidget,
++    QWidgetAction,
+ )
+ 
+ from . import __version__
+-from .ai_client import AISettings, generate_lab_draft
++from .ai_client import (
++    CONTEXT_LIMIT,
++    AISettings,
++    discover_local_models,
++    generate_lab_draft,
++    is_local_endpoint,
++)
+ from .appicon import app_icon
+ from .config import ConfigManager
+ from .diagnostics import export_diagnostic_zip
+@@ -97,6 +116,7 @@ from .export_options import (
+ )
+ from .i18n import Translator
+ from .icons import icon as themed_icon
++from .theme import animate as theme_animate, reduce_motion, type_ramp
+ from .markdown_export import export_all_projects_markdown, export_project_markdown, export_record_markdown
+ from .labpkg import export_labpkg, import_labpkg_as_copy, inspect_labpkg, merge_labpkg_append
+ from .markdown_utils import html_to_markdown_source, markdown_contains_table, set_markdown_document
+@@ -111,7 +131,7 @@ from .report_export import (
+ )
+ from .startup import is_startup_enabled, set_startup_enabled
+ from .templates import DEFAULT_TEMPLATE_ID, iter_templates, set_custom_templates
+-from .theme import badge_style, build_palette, chip_style, stylesheet, tokens, warn_chip_style
++from .theme import MONO_FAMILIES, UI_FAMILIES, build_palette, repolish, stylesheet, tokens
+ from .storage import (
+     DataDirLockError,
+     LabStorage,
+@@ -125,6 +145,8 @@ from .storage import (
+ STATUS_VALUES = ["draft", "active", "review", "confirmed", "problem"]
+ BLOCK_TYPES = ["text"]
+ DEFAULT_SHORTCUTS = {
++    "command_palette": "Ctrl+K",
++    "ai_assist": "Ctrl+Shift+A",
+     "new_project": "Ctrl+Shift+N",
+     "new_record": "Ctrl+N",
+     "quick_capture": "Ctrl+Shift+Q",
+@@ -468,15 +490,24 @@ def record_drag_payload(mime_data: Any) -> dict[str, str] | None:
+ 
+ 
+ def apply_font(app: QApplication, config: ConfigManager) -> None:
+-    # Default to a CJK-capable family so Chinese text never falls back to
+-    # Segoe UI glyph mixing; the QSS no longer pins any font itself.
+-    family = config.config.get("font_family") or "Microsoft YaHei UI"
++    # Design-system family chain (DESIGN_SYSTEM.md §4): Segoe UI Variable
++    # first, Microsoft YaHei UI as the CJK fallback so Chinese text never
++    # glyph-mixes. A user-chosen family is honored ahead of the chain.
++    families = list(UI_FAMILIES)
++    custom = str(config.config.get("font_family") or "").strip()
++    if custom:
++        if custom in families:
++            families.remove(custom)
++        families.insert(0, custom)
+     try:
+         size = int(config.config.get("font_size") or 10)
+     except (TypeError, ValueError):
+         size = 10
+     size = max(8, min(22, size))
+-    app.setFont(QFont(family, size))
++    font = QFont()
++    font.setFamilies(families)
++    font.setPointSize(size)
++    app.setFont(font)
+ 
+ 
+ class ElidedButton(QPushButton):
+@@ -496,6 +527,415 @@ class ElidedButton(QPushButton):
+         self.setText(self.fontMetrics().elidedText(self._full, Qt.ElideRight, width))
+ 
+ 
++class ElidedLabel(QLabel):
++    """Elides in resizeEvent; Ignored policy so long text can never inflate
++    the hosting pane's minimum width (same discipline as ElidedButton)."""
++
++    def __init__(self, parent: QWidget | None = None) -> None:
++        super().__init__(parent)
++        self._full = ""
++        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
++
++    def setFullText(self, text: str) -> None:
++        self._full = text
++        self.setToolTip(text)
++        self._elide()
++
++    def resizeEvent(self, event: Any) -> None:
++        super().resizeEvent(event)
++        self._elide()
++
++    def _elide(self) -> None:
++        self.setText(self.fontMetrics().elidedText(self._full, Qt.ElideRight, max(0, self.width() - 8)))
++
++
++class FlowLayout(QLayout):
++    """Qt's documented flow layout: children wrap to new rows, so a row of
++    chips has a one-chip minimum width instead of the sum of all chips —
++    the entry pane stays narrowable and never squeezes the editor canvas."""
++
++    def __init__(self, parent: QWidget | None = None, spacing: int = 4) -> None:
++        super().__init__(parent)
++        self.setContentsMargins(0, 0, 0, 0)
++        self._spacing = spacing
++        self._items: list[Any] = []
++
++    def addItem(self, item: Any) -> None:
++        self._items.append(item)
++
++    def count(self) -> int:
++        return len(self._items)
++
++    def itemAt(self, index: int) -> Any:
++        return self._items[index] if 0 <= index < len(self._items) else None
++
++    def takeAt(self, index: int) -> Any:
++        return self._items.pop(index) if 0 <= index < len(self._items) else None
++
++    def expandingDirections(self) -> Qt.Orientations:
++        return Qt.Orientations(Qt.Orientation(0))
++
++    def hasHeightForWidth(self) -> bool:
++        return True
++
++    def heightForWidth(self, width: int) -> int:
++        return self._do_layout(QRect(0, 0, width, 0), True)
++
++    def setGeometry(self, rect: QRect) -> None:
++        super().setGeometry(rect)
++        self._do_layout(rect, False)
++
++    def sizeHint(self) -> QSize:
++        return self.minimumSize()
++
++    def minimumSize(self) -> QSize:
++        size = QSize()
++        for item in self._items:
++            size = size.expandedTo(item.minimumSize())
++        margins = self.contentsMargins()
++        return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
++
++    def _do_layout(self, rect: QRect, test_only: bool) -> int:
++        margins = self.contentsMargins()
++        effective = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
++        x, y = effective.x(), effective.y()
++        line_height = 0
++        for item in self._items:
++            hint = item.sizeHint()
++            next_x = x + hint.width() + self._spacing
++            if next_x - self._spacing > effective.right() + 1 and line_height > 0:
++                x = effective.x()
++                y = y + line_height + self._spacing
++                next_x = x + hint.width() + self._spacing
++                line_height = 0
++            if not test_only:
++                item.setGeometry(QRect(QPoint(x, y), hint))
++            x = next_x
++            line_height = max(line_height, hint.height())
++        return y + line_height - rect.y() + margins.bottom()
++
++
++_NOISE_TILE: QPixmap | None = None
++
++
++def _noise_tile() -> QPixmap:
++    """128×128 mono noise, ±4 luma at low alpha — kills gradient banding and
++    makes the simulated Mica read as material (DS §3.1). Seeded: deterministic."""
++    global _NOISE_TILE
++    if _NOISE_TILE is None:
++        rng = random.Random(0x1AB)
++        pixmap = QPixmap(128, 128)
++        pixmap.fill(Qt.transparent)
++        painter = QPainter(pixmap)
++        for y in range(128):
++            for x in range(128):
++                delta = rng.randint(-4, 4)
++                if delta:
++                    shade = 255 if delta > 0 else 0
++                    painter.setPen(QColor(shade, shade, shade, abs(delta) * 12))
++                    painter.drawPoint(x, y)
++        painter.end()
++        _NOISE_TILE = pixmap
++    return _NOISE_TILE
++
++
++def _build_mica_pixmap(theme: str, width: int, height: int) -> QPixmap:
++    """Simulated Mica wash for the chrome band: vertical gradient + a 4%%
++    accent bloom top-left + 2.5%% noise (DS §3.1). Cached by the caller."""
++    t = tokens(theme)
++    pixmap = QPixmap(max(1, width), max(1, height))
++    painter = QPainter(pixmap)
++    top = QColor(t["surface_1"])
++    bottom = QColor(t["surface_1"])
++    if theme == "dark":
++        top = top.lighter(104)
++    else:
++        bottom = bottom.darker(101)
++    gradient = QLinearGradient(0, 0, 0, height)
++    gradient.setColorAt(0.0, top)
++    gradient.setColorAt(1.0, bottom)
++    painter.fillRect(pixmap.rect(), gradient)
++    bloom_color = QColor(t["accent_rest"])
++    bloom_color.setAlpha(10 if theme == "dark" else 6)
++    bloom = QRadialGradient(width * 0.18, -height * 0.10, max(width, height) * 0.9)
++    bloom.setColorAt(0.0, bloom_color)
++    transparent = QColor(bloom_color)
++    transparent.setAlpha(0)
++    bloom.setColorAt(1.0, transparent)
++    painter.fillRect(pixmap.rect(), bloom)
++    painter.setOpacity(0.025 if theme == "dark" else 0.018)
++    painter.drawTiledPixmap(pixmap.rect(), _noise_tile())
++    painter.end()
++    return pixmap
++
++
++class ChromePane(QWidget):
++    """Sidebar/header chrome painted with the simulated Mica wash, cached per
++    (theme, size); children stay QSS-styled. Draws its own edge hairline."""
++
++    def __init__(self, window: Any, edge: str, parent: QWidget | None = None) -> None:
++        super().__init__(parent)
++        self._window = window
++        self._edge = edge  # "right" or "bottom"
++        self._cache: QPixmap | None = None
++        self._cache_key: tuple[str, int, int] | None = None
++
++    def invalidate_chrome(self) -> None:
++        self._cache_key = None
++        self.update()
++
++    def paintEvent(self, event: Any) -> None:
++        theme = self._window.current_theme()
++        key = (theme, self.width(), self.height())
++        if key != self._cache_key:
++            self._cache = _build_mica_pixmap(theme, self.width(), self.height())
++            self._cache_key = key
++        painter = QPainter(self)
++        painter.drawPixmap(0, 0, self._cache)
++        painter.setPen(QColor(tokens(theme)["hairline_rest"]))
++        if self._edge == "right":
++            painter.drawLine(self.width() - 1, 0, self.width() - 1, self.height())
++        else:
++            painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
++
++
++class AssistPanel(QWidget):
++    """Local-first AI Assist (DS §3.5): always-visible provenance pill,
++    Ollama / LM Studio auto-discovery, visible context scope before every
++    call, and drafts that never touch the record until explicitly inserted."""
++
++    def __init__(self, window: Any) -> None:
++        super().__init__()
++        self.main = window
++        self.tr = window.tr
++        self.setObjectName("assistPanel")
++        self.setFixedWidth(340)
++        self._busy = False
++        self._draft_record_id = ""
++        self._draft_model = ""
++
++        lay = QVBoxLayout(self)
++        lay.setContentsMargins(16, 16, 16, 16)
++        lay.setSpacing(10)
++
++        head = QHBoxLayout()
++        head.setSpacing(8)
++        title = QLabel(self.tr.t("ai_assist"))
++        title.setObjectName("cardTitle")
++        self.pill = QLabel("")
++        self.pill.setObjectName("aiPill")
++        close_btn = QToolButton()
++        close_btn.setToolTip(self.tr.t("ai_assist"))
++        window._icon(close_btn, "close")
++        close_btn.clicked.connect(lambda: window.toggle_assist_panel(False))
++        head.addWidget(title)
++        head.addStretch(1)
++        head.addWidget(self.pill)
++        head.addWidget(close_btn)
++        lay.addLayout(head)
++
++        self.model_combo = QComboBox()
++        self.model_combo.currentIndexChanged.connect(lambda _index: self._update_pill())
++        lay.addWidget(self.model_combo)
++        detect = QPushButton(self.tr.t("ai_detect"))
++        detect.setObjectName("ghost")
++        window._icon(detect, "refresh")
++        detect.clicked.connect(self.refresh_models)
++        lay.addWidget(detect)
++
++        self.context_label = QLabel("")
++        self.context_label.setObjectName("muted")
++        self.context_label.setWordWrap(True)
++        lay.addWidget(self.context_label)
++
++        self.generate_btn = QPushButton(self.tr.t("ai_draft"))
++        self.generate_btn.setObjectName("primary")
++        self.generate_btn.clicked.connect(self.generate)
++        lay.addWidget(self.generate_btn)
++
++        self.offline_hint = QLabel(self.tr.t("ai_offline_hint"))
++        self.offline_hint.setObjectName("faint")
++        self.offline_hint.setWordWrap(True)
++        lay.addWidget(self.offline_hint)
++        self.skeleton_btn = QPushButton(self.tr.t("ai_insert_skeleton"))
++        self.skeleton_btn.setObjectName("ghost")
++        self.skeleton_btn.clicked.connect(self.insert_skeleton)
++        lay.addWidget(self.skeleton_btn)
++
++        self.draft_frame = QFrame()
++        self.draft_frame.setObjectName("draftCard")
++        draft_lay = QVBoxLayout(self.draft_frame)
++        draft_lay.setContentsMargins(10, 10, 10, 10)
++        draft_lay.setSpacing(6)
++        note = QLabel(self.tr.t("ai_pending_note"))
++        note.setObjectName("faint")
++        note.setWordWrap(True)
++        draft_lay.addWidget(note)
++        self.draft_view = QPlainTextEdit()
++        self.draft_view.setReadOnly(True)
++        draft_lay.addWidget(self.draft_view, 1)
++        draft_buttons = QHBoxLayout()
++        insert_btn = QPushButton(self.tr.t("ai_insert_block"))
++        insert_btn.clicked.connect(self.insert_draft)
++        copy_btn = QPushButton(self.tr.t("ai_copy"))
++        copy_btn.setObjectName("ghost")
++        copy_btn.clicked.connect(self.copy_draft)
++        discard_btn = QPushButton(self.tr.t("ai_discard"))
++        discard_btn.setObjectName("danger")
++        discard_btn.clicked.connect(self.discard_draft)
++        draft_buttons.addWidget(insert_btn)
++        draft_buttons.addWidget(copy_btn)
++        draft_buttons.addStretch(1)
++        draft_buttons.addWidget(discard_btn)
++        draft_lay.addLayout(draft_buttons)
++        self.draft_frame.setVisible(False)
++        lay.addWidget(self.draft_frame, 1)
++        lay.addStretch(1)
++
++        self.refresh_models()
++
++    def refresh_models(self) -> None:
++        local = discover_local_models()
++        self.model_combo.blockSignals(True)
++        self.model_combo.clear()
++        for m in local:
++            self.model_combo.addItem(f"{m.provider} · {m.model}", ("local", m.base_url, "", m.model))
++        url = str(self.main.config.config.get("ai_base_url", "") or "").strip()
++        model = str(self.main.config.config.get("ai_model", "") or "").strip()
++        key = str(self.main.config.config.get("ai_api_key", "") or "")
++        if url and model:
++            kind = "local" if is_local_endpoint(url) else "cloud"
++            label = self.tr.t("ai_cloud") if kind == "cloud" else self.tr.t("ai_local").split("·")[0].strip()
++            self.model_combo.addItem(f"{label} · {model}", (kind, url, key, model))
++        self.model_combo.blockSignals(False)
++        if self.model_combo.count():
++            self.model_combo.setCurrentIndex(0)
++        self.refresh_context()
++
++    def _selected(self) -> tuple[str, AISettings] | None:
++        data = self.model_combo.currentData()
++        if not data:
++            return None
++        kind, url, key, model = data
++        return kind, AISettings(url, key, model)
++
++    def _update_pill(self) -> None:
++        selected = self._selected()
++        state = "offline" if selected is None else selected[0]
++        text_key = {"local": "ai_local", "cloud": "ai_cloud", "offline": "ai_offline"}[state]
++        self.pill.setText(self.tr.t(text_key))
++        if self.pill.property("state") != state:
++            self.pill.setProperty("state", state)
++            repolish(self.pill)
++        offline = selected is None
++        self.generate_btn.setEnabled(not offline and bool(self.main.current_record_id) and not self._busy)
++        self.offline_hint.setVisible(offline)
++        self.skeleton_btn.setVisible(offline and bool(self.main.current_record_id))
++
++    def refresh_context(self) -> None:
++        rid = self.main.current_record_id
++        if not rid:
++            self.context_label.setText(self.tr.t("no_record"))
++        else:
++            record = self.main.storage.get_record(rid)
++            context = self.main.storage.record_context_text(rid)
++            title = (record["title"] if record else "") or self.tr.t("untitled")
++            self.context_label.setText(
++                self.tr.t("ai_context_scope").format(
++                    title=title,
++                    blocks=len(self.main.block_widgets),
++                    chars=len(context),
++                    limit=CONTEXT_LIMIT,
++                )
++            )
++        self._update_pill()
++
++    def generate(self) -> None:
++        selected = self._selected()
++        rid = self.main.current_record_id
++        if not selected or not rid:
++            return
++        kind, settings = selected
++        if kind == "cloud" and not self._cloud_consented(settings.base_url):
++            return
++        self.main.save_current_record()
++        context = self.main.storage.record_context_text(rid)
++        self._busy = True
++        self._update_pill()
++        self.main.statusBar().showMessage(self.tr.t("ai_generating"))
++        started = self.main.start_ai_worker(
++            settings,
++            context,
++            rid,
++            on_finished=lambda text, r=rid, m=settings.model: self._on_draft(r, m, text),
++            on_error=self._on_error,
++        )
++        if not started:
++            self._busy = False
++            self._update_pill()
++
++    def _cloud_consented(self, base_url: str) -> bool:
++        pid = self.main.current_project_id
++        consented = list(self.main.config.config.get("ai_cloud_consented_projects") or [])
++        if pid and pid in consented:
++            return True
++        answer = QMessageBox.question(
++            self,
++            self.tr.t("ai_cloud_consent_title"),
++            self.tr.t("ai_cloud_consent_body").format(host=base_url),
++            QMessageBox.Yes | QMessageBox.No,
++            QMessageBox.No,
++        )
++        if answer != QMessageBox.Yes:
++            return False
++        if pid:
++            consented.append(pid)
++            self.main.config.config["ai_cloud_consented_projects"] = consented
++            self.main.config.save()
++        return True
++
++    def _on_draft(self, record_id: str, model: str, text: str) -> None:
++        self._busy = False
++        self.main.statusBar().showMessage(self.tr.t("ai_done"), 5000)
++        self.main.storage.create_ai_log(record_id, "draft", model, "current record", text)
++        self._draft_record_id = record_id
++        self._draft_model = model
++        self.draft_view.setPlainText(text)
++        self.draft_frame.setVisible(True)
++        self._update_pill()
++
++    def _on_error(self, message: str) -> None:
++        self._busy = False
++        self.main.statusBar().clearMessage()
++        QMessageBox.critical(self, self.tr.t("ai_draft"), message)
++        self._update_pill()
++
++    def insert_draft(self) -> None:
++        text = self.draft_view.toPlainText().strip()
++        rid = self._draft_record_id or self.main.current_record_id
++        if not text or not rid:
++            return
++        footer = self.tr.t("ai_provenance").format(
++            model=self._draft_model, date=datetime.now().strftime("%Y-%m-%d %H:%M")
++        )
++        self.main.insert_generated_block(rid, f"{text}\n\n---\n{footer}")
++        self.discard_draft()
++
++    def copy_draft(self) -> None:
++        QApplication.clipboard().setText(self.draft_view.toPlainText())
++
++    def discard_draft(self) -> None:
++        self.draft_frame.setVisible(False)
++        self.draft_view.clear()
++        self._draft_record_id = ""
++        self._draft_model = ""
++
++    def insert_skeleton(self) -> None:
++        rid = self.main.current_record_id
++        if rid:
++            self.main.insert_generated_block(rid, self.tr.t("ai_skeleton_text"))
++
++
+ class ProjectListWidget(QListWidget):
+     recordDropped = Signal(str, str)
+ 
+@@ -727,9 +1167,14 @@ class MainWindow(QMainWindow):
+     def build_ui(self) -> None:
+         self.build_window_actions()
+         self._icon_widgets = []
+-        central = QSplitter(Qt.Horizontal)
++        # Fixed rail-style shell (DS §3.1): the sidebar is navigation chrome,
++        # not a user-resizable pane — no splitter handle.
++        central = QWidget()
+         central.setObjectName("workspace")
+-        central.addWidget(self.build_sidebar())
++        root = QHBoxLayout(central)
++        root.setContentsMargins(0, 0, 0, 0)
++        root.setSpacing(0)
++        root.addWidget(self.build_sidebar())
+ 
+         right = QWidget()
+         right_layout = QVBoxLayout(right)
+@@ -742,12 +1187,8 @@ class MainWindow(QMainWindow):
+         self.stack.addWidget(self.build_workspace())
+         self.stack.addWidget(self.build_review_page())
+         right_layout.addWidget(self.stack, 1)
+-        central.addWidget(right)
+-        central.setStretchFactor(0, 0)
+-        central.setStretchFactor(1, 1)
+-        central.setCollapsible(0, False)
+-        central.setCollapsible(1, False)
+-        central.setSizes([252, 1060])
++        root.addWidget(right, 1)
++        root.addWidget(self.build_assist_panel())
+ 
+         self.setCentralWidget(central)
+         self.statusBar().showMessage(self.tr.t("save_ready"))
+@@ -769,12 +1210,33 @@ class MainWindow(QMainWindow):
+                 continue  # widget already destroyed
+         self._icon_widgets = alive
+ 
++    def build_assist_panel(self) -> QWidget:
++        self.assist_panel = AssistPanel(self)
++        visible = bool(self.config.config.get("assist_visible", False))
++        self.assist_panel.setVisible(visible)
++        if hasattr(self, "assist_btn"):
++            self.assist_btn.setChecked(visible)
++        return self.assist_panel
++
++    def toggle_assist_panel(self, visible: bool | None = None) -> None:
++        if not hasattr(self, "assist_panel"):
++            return
++        target = (not self.assist_panel.isVisible()) if visible is None else bool(visible)
++        self.assist_panel.setVisible(target)
++        self.config.config["assist_visible"] = target
++        if hasattr(self, "assist_btn"):
++            self.assist_btn.setChecked(target)
++        if target:
++            self.assist_panel.refresh_models()
++
+     def build_window_actions(self) -> None:
+         for action in self.action_by_key.values():
+             self.removeAction(action)
+             action.deleteLater()
+         self.action_by_key = {}
+         for key, callback in [
++            ("command_palette", self.open_command_palette),
++            ("ai_assist", lambda: self.toggle_assist_panel()),
+             ("new_project", self.new_project),
+             ("new_record", self.new_record),
+             ("quick_capture", self.quick_capture),
+@@ -798,13 +1260,20 @@ class MainWindow(QMainWindow):
+         return str(shortcuts.get(key) or DEFAULT_SHORTCUTS.get(key, ""))
+ 
+     def build_sidebar(self) -> QWidget:
+-        pane = QWidget()
++        pane = ChromePane(self, "right")
+         pane.setObjectName("sidebar")
+-        pane.setMinimumWidth(208)
+-        pane.setMaximumWidth(360)
++        pane.setFixedWidth(256)
++        self.sidebar_pane = pane
+         layout = QVBoxLayout(pane)
+         layout.setContentsMargins(14, 16, 14, 14)
+         layout.setSpacing(10)
++        # Sliding accent pill: the "you are here" mark always exists somewhere
++        # (DS motion #1); it hides on the workspace, where the highlighted
++        # project row carries the selection instead.
++        self.nav_pill = QFrame(pane)
++        self.nav_pill.setObjectName("navPill")
++        self.nav_pill.setFixedSize(3, 20)
++        self.nav_pill.hide()
+ 
+         brand_row = QHBoxLayout()
+         brand_row.setSpacing(8)
+@@ -915,9 +1384,10 @@ class MainWindow(QMainWindow):
+                 self.show_workspace()
+ 
+     def build_header(self) -> QWidget:
+-        bar = QWidget()
++        bar = ChromePane(self, "bottom")
+         bar.setObjectName("header")
+         bar.setFixedHeight(56)
++        self.header_bar = bar
+         layout = QHBoxLayout(bar)
+         layout.setContentsMargins(22, 8, 16, 8)
+         layout.setSpacing(8)
+@@ -931,34 +1401,34 @@ class MainWindow(QMainWindow):
+         new_entry.setFixedHeight(34)
+         new_entry.clicked.connect(self.new_record)
+         new_entry.setIcon(themed_icon("plus", tokens(self.current_theme())["accent_fg"]))
++        self.new_record_btn = new_entry
+         export_btn = QPushButton(self.tr.t("export"))
+         export_btn.setObjectName("ghost")
+         export_btn.setFixedHeight(34)
+         export_btn.clicked.connect(self.open_export_dialog)
+-        more_btn = QToolButton()
+-        more_btn.setToolTip(self.tr.t("more"))
+-        more_btn.setFixedHeight(34)
+-        more_btn.setPopupMode(QToolButton.InstantPopup)
+-        self._icon(more_btn, "dots")
+-        menu = QMenu(more_btn)
+-        menu.addAction(self.tr.t("global_search"), self.open_global_search)
+-        menu.addAction(self.tr.t("quick_capture"), self.quick_capture)
+-        menu.addSeparator()
+-        menu.addAction(self.tr.t("samples"), self.open_samples)
+-        menu.addAction(self.tr.t("resources"), self.open_resources)
+-        menu.addAction(self.tr.t("manage_templates"), self.open_template_manager)
+-        menu.addSeparator()
+-        menu.addAction(self.tr.t("recently_deleted"), self.open_recently_deleted)
+-        menu.addAction(self.tr.t("backup_now"), self.backup_now)
+-        menu.addAction(self.tr.t("restore_backup"), self.restore_backup)
+-        menu.addSeparator()
+-        menu.addAction(self.tr.t("export_data_package"), self.export_package)
+-        menu.addAction(self.tr.t("import_package"), self.import_package)
+-        menu.addAction(self.tr.t("diagnostics"), self.export_diagnostics)
+-        more_btn.setMenu(menu)
++        # The old 11-action "..." overflow menu is gone: every one of those
++        # actions now lives in the Ctrl+K command palette, and this visible
++        # search button keeps the palette discoverable for mouse-first users.
++        self.header_search_btn = QPushButton()
++        self.header_search_btn.setObjectName("headerSearch")
++        self.header_search_btn.setFixedHeight(34)
++        self.header_search_btn.setMinimumWidth(190)
++        self.header_search_btn.setCursor(Qt.PointingHandCursor)
++        shortcut_hint = self.shortcut("command_palette")
++        label = self.tr.t("search")
++        self.header_search_btn.setText(f"{label}   {shortcut_hint}" if shortcut_hint else label)
++        self.header_search_btn.clicked.connect(self.open_command_palette)
++        self._icon(self.header_search_btn, "search")
++        self.assist_btn = QToolButton()
++        self.assist_btn.setCheckable(True)
++        self.assist_btn.setToolTip(self.tr.t("ai_assist"))
++        self.assist_btn.setFixedHeight(34)
++        self._icon(self.assist_btn, "panel-right")
++        self.assist_btn.clicked.connect(lambda checked: self.toggle_assist_panel(checked))
++        layout.addWidget(self.header_search_btn)
+         layout.addWidget(new_entry)
+         layout.addWidget(export_btn)
+-        layout.addWidget(more_btn)
++        layout.addWidget(self.assist_btn)
+         return bar
+ 
+     def build_dashboard(self) -> QWidget:
+@@ -982,11 +1452,12 @@ class MainWindow(QMainWindow):
+         self.dash_date.setObjectName("faint")
+         v.addWidget(self.dash_date)
+ 
++        # Secondary by design: the header "New record" is the one primary
++        # create action (every create affordance names or implies its target).
+         today_btn = QPushButton(self.tr.t("new_today"))
+-        today_btn.setObjectName("primary")
+-        today_btn.setMinimumHeight(42)
++        today_btn.setMinimumHeight(36)
+         today_btn.clicked.connect(self.new_today)
+-        today_btn.setIcon(themed_icon("plus", tokens(self.current_theme())["accent_fg"]))
++        self._icon(today_btn, "plus")
+         row = QHBoxLayout()
+         row.addWidget(today_btn)
+         row.addStretch(1)
+@@ -1167,8 +1638,10 @@ class MainWindow(QMainWindow):
+         self.record_search.textChanged.connect(lambda _text: self._search_timer.start())
+         layout.addWidget(self.record_search)
+ 
+-        filters = QHBoxLayout()
+-        filters.setSpacing(6)
++        # Filter state lives in the four combos exactly as before, but the
++        # presentation follows the DS: status = always-visible chips, the
++        # rarer period/sort/tag controls fold into a funnel popover, and a
++        # dismissible "Filtered · n" pill makes silent filters impossible.
+         self.status_filter = QComboBox()
+         self.status_filter.addItem(self.tr.t("all_status"), "")
+         for status in STATUS_VALUES:
+@@ -1183,12 +1656,6 @@ class MainWindow(QMainWindow):
+         ]:
+             self.period_filter.addItem(label, value)
+         self.period_filter.currentIndexChanged.connect(self.refresh_records)
+-        filters.addWidget(self.status_filter, 1)
+-        filters.addWidget(self.period_filter, 1)
+-        layout.addLayout(filters)
+-
+-        filters2 = QHBoxLayout()
+-        filters2.setSpacing(6)
+         self.sort_combo = QComboBox()
+         for label, value in [
+             (self.tr.t("sort_date"), "date"),
+@@ -1200,21 +1667,53 @@ class MainWindow(QMainWindow):
+         self.tag_filter = QComboBox()
+         self.tag_filter.addItem(self.tr.t("all_tags"), "")
+         self.tag_filter.currentIndexChanged.connect(self.refresh_records)
+-        filters2.addWidget(self.sort_combo, 1)
+-        filters2.addWidget(self.tag_filter, 1)
+-        layout.addLayout(filters2)
++
++        chips_row = FlowLayout(spacing=4)
++        self.status_chips: dict[str, QToolButton] = {}
++        for value in [""] + list(STATUS_VALUES):
++            chip = QToolButton()
++            chip.setObjectName("statusChip")
++            chip.setCheckable(True)
++            chip.setCursor(Qt.PointingHandCursor)
++            if value:
++                chip.setProperty("status", value)
++            chip.setText(self.tr.t("all_status") if not value else self.tr.t(value))
++            chip.clicked.connect(lambda _checked=False, v=value: self._on_status_chip(v))
++            self.status_chips[value] = chip
++            chips_row.addWidget(chip)
++        self.filter_btn = QToolButton()
++        self.filter_btn.setObjectName("filterBtn")
++        self.filter_btn.setToolTip(self.tr.t("filters"))
++        self.filter_btn.setPopupMode(QToolButton.InstantPopup)
++        self._icon(self.filter_btn, "filter")
++        filter_menu = QMenu(self.filter_btn)
++        filter_panel = QWidget()
++        filter_lay = QVBoxLayout(filter_panel)
++        filter_lay.setContentsMargins(12, 10, 12, 10)
++        filter_lay.setSpacing(8)
++        filter_lay.addWidget(self.period_filter)
++        filter_lay.addWidget(self.sort_combo)
++        filter_lay.addWidget(self.tag_filter)
++        filter_action = QWidgetAction(filter_menu)
++        filter_action.setDefaultWidget(filter_panel)
++        filter_menu.addAction(filter_action)
++        self.filter_btn.setMenu(filter_menu)
++        chips_row.addWidget(self.filter_btn)
++        layout.addLayout(chips_row)
++        self._sync_status_chips()
+ 
+         count_row = QHBoxLayout()
+         count_row.setSpacing(6)
+         self.entry_count = QLabel("")
+         self.entry_count.setObjectName("faint")
+         count_row.addWidget(self.entry_count, 1)
+-        self.clear_filters_btn = QToolButton()
+-        self.clear_filters_btn.setToolTip(self.tr.t("clear"))
+-        self.clear_filters_btn.clicked.connect(self.clear_entry_filters)
+-        self.clear_filters_btn.setVisible(False)
+-        self._icon(self.clear_filters_btn, "close")
+-        count_row.addWidget(self.clear_filters_btn)
++        self.filter_pill = QPushButton("")
++        self.filter_pill.setObjectName("filterPill")
++        self.filter_pill.setCursor(Qt.PointingHandCursor)
++        self.filter_pill.setToolTip(self.tr.t("clear"))
++        self.filter_pill.clicked.connect(self.clear_entry_filters)
++        self.filter_pill.setVisible(False)
++        count_row.addWidget(self.filter_pill)
+         layout.addLayout(count_row)
+ 
+         self.entry_scroll = QScrollArea()
+@@ -1249,7 +1748,9 @@ class MainWindow(QMainWindow):
+         self.title_edit.setPlaceholderText(self.tr.t("title"))
+         self.title_edit.textChanged.connect(self.mark_dirty)
+         self.entry_no_chip = QLabel("")
+-        self.entry_no_chip.setObjectName("muted")
++        self.entry_no_chip.setObjectName("chip")
++        self.entry_no_chip.setProperty("mono", True)
++        self.entry_no_chip.setVisible(False)
+         self.status_badge = StatusBadge("")
+         self.entry_menu_btn = QToolButton()
+         self.entry_menu_btn.setToolTip(self.tr.t("more"))
+@@ -1318,7 +1819,26 @@ class MainWindow(QMainWindow):
+         self._grid_field(grid, 2, 0, self.tr.t("tags"), self.tags_edit, span=3)
+         grid.setColumnStretch(1, 1)
+         grid.setColumnStretch(3, 1)
+-        chrome.addLayout(grid)
++        # Properties strip (DS §3.2): write-once metadata collapses to one
++        # summary line so it stops taxing every read; expand on demand.
++        props_header = QHBoxLayout()
++        props_header.setSpacing(8)
++        self.props_toggle = QPushButton(self.tr.t("properties"))
++        self.props_toggle.setObjectName("propsToggle")
++        self.props_toggle.setCursor(Qt.PointingHandCursor)
++        self.props_toggle.clicked.connect(lambda: self._toggle_properties())
++        self.props_summary = ElidedLabel()
++        self.props_summary.setObjectName("propsSummary")
++        props_header.addWidget(self.props_toggle)
++        props_header.addWidget(self.props_summary, 1)
++        chrome.addLayout(props_header)
++        self.props_panel = QWidget()
++        panel_lay = QVBoxLayout(self.props_panel)
++        panel_lay.setContentsMargins(0, 0, 0, 0)
++        panel_lay.addLayout(grid)
++        chrome.addWidget(self.props_panel)
++        self._props_expanded = bool(self.config.config.get("properties_expanded", False))
++        self._apply_props_state()
+ 
+         line = QFrame()
+         line.setObjectName("hline")
+@@ -1386,7 +1906,6 @@ class MainWindow(QMainWindow):
+         self.editor_hint.setObjectName("muted")
+         self.editor_hint.setAlignment(Qt.AlignCenter)
+         empty_new = QPushButton(self.tr.t("new_record"))
+-        empty_new.setObjectName("primary")
+         empty_new.clicked.connect(self.new_record)
+         empty_row = QHBoxLayout()
+         empty_row.addStretch(1)
+@@ -1418,6 +1937,36 @@ class MainWindow(QMainWindow):
+         grid.addWidget(lbl, row, col)
+         grid.addWidget(widget, row, col + 1, 1, span)
+ 
++    def _toggle_properties(self, expanded: bool | None = None) -> None:
++        self._props_expanded = (not self._props_expanded) if expanded is None else expanded
++        self.config.config["properties_expanded"] = self._props_expanded
++        self._apply_props_state()
++
++    def _apply_props_state(self) -> None:
++        if not hasattr(self, "props_panel"):
++            return
++        self.props_panel.setVisible(self._props_expanded)
++        self.props_summary.setVisible(not self._props_expanded)
++        color = tokens(self.current_theme())["text_muted"]
++        self.props_toggle.setIcon(
++            themed_icon("chevron-down" if self._props_expanded else "chevron-right", color)
++        )
++        if not self._props_expanded:
++            self._refresh_props_summary()
++
++    def _refresh_props_summary(self) -> None:
++        if not hasattr(self, "props_summary"):
++            return
++        parts = [self.date_edit.date().toString("yyyy-MM-dd")]
++        if self.recorder_edit.text().strip():
++            parts.append(self.recorder_edit.text().strip())
++        if self.reviewer_edit.text().strip():
++            parts.append(self.reviewer_edit.text().strip())
++        tags = [t for t in re.split(r"[,，;；\s]+", self.tags_edit.text()) if t]
++        if tags:
++            parts.append(" ".join("#" + t for t in tags[:3]) + (f" +{len(tags) - 3}" if len(tags) > 3 else ""))
++        self.props_summary.setFullText("  ·  ".join(parts))
++
+     def build_add_block_menu(self) -> QMenu:
+         menu = QMenu(self)
+         for block_type in BLOCK_TYPES:
+@@ -1427,31 +1976,139 @@ class MainWindow(QMainWindow):
+ 
+     # --- view switching --------------------------------------------------
+ 
++    def _fade_from_snapshot(self, host: QWidget, pixmap: QPixmap, role: str = "base") -> None:
++        """DS motion #3: hard-swap underneath, fade a static snapshot out."""
++        overlay = QLabel(host)
++        overlay.setPixmap(pixmap)
++        overlay.setGeometry(host.rect())
++        overlay.setScaledContents(True)
++        overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
++        effect = QGraphicsOpacityEffect(overlay)
++        overlay.setGraphicsEffect(effect)
++        effect.setOpacity(1.0)
++        overlay.show()
++        overlay.raise_()
++        anim = theme_animate(effect, b"opacity", 0.0, role=role, curve="decelerate")
++        anim.finished.connect(overlay.deleteLater)
++
++    def _transition_stack(self, index: int) -> None:
++        if self.stack.currentIndex() == index:
++            return
++        if self.isVisible() and not reduce_motion():
++            snapshot = self.stack.grab()
++            self.stack.setCurrentIndex(index)
++            self._fade_from_snapshot(self.stack, snapshot)
++        else:
++            self.stack.setCurrentIndex(index)
++
+     def _set_nav(self, active: str) -> None:
++        """Exactly-one-selected law: either a nav button is checked or the
++        current project row is highlighted (workspace) — never both, never
++        neither (DESIGN_SYSTEM/PLAN nav model, Phase-0 bridge)."""
+         if hasattr(self, "home_btn"):
+             self.home_btn.setChecked(active == "home")
+         if hasattr(self, "todo_btn"):
+             self.todo_btn.setChecked(active == "todos")
+         if hasattr(self, "review_btn"):
+             self.review_btn.setChecked(active == "review")
++        if hasattr(self, "project_list"):
++            self.project_list.blockSignals(True)
++            if active == "workspace":
++                self._sync_project_selection()
++            else:
++                self.project_list.setCurrentItem(None)
++            self.project_list.blockSignals(False)
++        self._nav_active = active
++        self._update_nav_icons(active)
++        self._update_nav_pill(active)
++        self._refresh_new_record_label()
++
++    def _nav_buttons(self) -> dict[str, tuple[QPushButton, str]]:
++        return {
++            "home": (self.home_btn, "home"),
++            "todos": (self.todo_btn, "check-square"),
++            "review": (self.review_btn, "flag"),
++        }
++
++    def _update_nav_icons(self, active: str) -> None:
++        if not hasattr(self, "home_btn"):
++            return
++        t = tokens(self.current_theme())
++        for key, (button, name) in self._nav_buttons().items():
++            if key == active:
++                button.setIcon(themed_icon(name + "-filled", t["accent"]))
++            else:
++                button.setIcon(themed_icon(name, t["text_muted"]))
++
++    def _update_nav_pill(self, active: str, animate_move: bool = True) -> None:
++        if not hasattr(self, "nav_pill"):
++            return
++        entry = self._nav_buttons().get(active)
++        if entry is None:
++            self.nav_pill.hide()
++            return
++        button = entry[0]
++        pos = button.mapTo(self.sidebar_pane, QPoint(0, 0))
++        target = QPoint(5, pos.y() + (button.height() - self.nav_pill.height()) // 2)
++        if not self.nav_pill.isVisible() or not animate_move or not self.isVisible():
++            self.nav_pill.move(target)
++        else:
++            theme_animate(self.nav_pill, b"pos", target, role="move", curve="standard")
++        self.nav_pill.show()
++        self.nav_pill.raise_()
++
++    def showEvent(self, event: Any) -> None:
++        super().showEvent(event)
++        # Buttons only have real geometry after the first layout pass.
++        QTimer.singleShot(0, lambda: self._update_nav_pill(getattr(self, "_nav_active", "home"), animate_move=False))
++
++    def _refresh_new_record_label(self) -> None:
++        """The one persistent create action names its target project so it is
++        never ambiguous about where the entry lands (create-names-target law)."""
++        if not hasattr(self, "new_record_btn"):
++            return
++        label = self.tr.t("new_record")
++        if self.current_project_id:
++            row = self.storage.db.execute(
++                "SELECT name FROM projects WHERE id = ?", (self.current_project_id,)
++            ).fetchone()
++            if row and row["name"]:
++                name = row["name"]
++                if len(name) > 20:
++                    name = name[:19] + "…"
++                label = f"{label}  ·  {name}"
++        self.new_record_btn.setText(label)
++
++    def _sync_project_selection(self) -> None:
++        """Highlight the current project row without firing selection signals.
++
++        Callers must wrap this in blockSignals (or rely on _set_nav doing so).
++        """
++        if not self.current_project_id:
++            return
++        for row in range(self.project_list.count()):
++            item = self.project_list.item(row)
++            if item.data(Qt.UserRole) == self.current_project_id:
++                self.project_list.setCurrentItem(item)
++                return
+ 
+     def show_home(self) -> None:
+         self.save_current_record()
+-        self.stack.setCurrentIndex(0)
++        self._transition_stack(0)
+         self._set_nav("home")
+         self.header_title.setText(self.tr.t("overview"))
+         self.refresh_dashboard()
+ 
+     def show_todos(self) -> None:
+         self.save_current_record()
+-        self.stack.setCurrentIndex(1)
++        self._transition_stack(1)
+         self._set_nav("todos")
+         self.header_title.setText(self.tr.t("todo_calendar"))
+         self.refresh_todo_marks()
+         self.refresh_todo_list()
+ 
+     def show_workspace(self) -> None:
+-        self.stack.setCurrentIndex(2)
++        self._transition_stack(2)
+         self._set_nav("workspace")
+         name = ""
+         if self.current_project_id:
+@@ -1463,7 +2120,7 @@ class MainWindow(QMainWindow):
+ 
+     def show_review(self) -> None:
+         self.save_current_record()
+-        self.stack.setCurrentIndex(3)
++        self._transition_stack(3)
+         self._set_nav("review")
+         self.header_title.setText(self.tr.t("review_queue"))
+         self.refresh_review()
+@@ -1542,20 +2199,37 @@ class MainWindow(QMainWindow):
+             app.setStyleSheet(stylesheet(theme, base_pt()))
+         self.update_theme_button()
+         self._retint_icons()
++        if hasattr(self, "sidebar_pane"):
++            self.sidebar_pane.invalidate_chrome()
++        if hasattr(self, "header_bar"):
++            self.header_bar.invalidate_chrome()
++        if hasattr(self, "_nav_active"):
++            self._update_nav_icons(self._nav_active)
++        if hasattr(self, "props_panel"):
++            self._apply_props_state()
+ 
+     def toggle_theme(self) -> None:
+         self.save_current_record()
+         self.config.config["theme"] = "light" if self.current_theme() == "dark" else "dark"
+         self.config.save()
+-        self.apply_theme()
+-        self.refresh_projects()
+-        self.refresh_records()
+-        self.refresh_dashboard()
+-        self.refresh_todo_marks()
+-        self.refresh_todo_list()
+-        self.refresh_review()
+-        if self.current_record_id and not self.dirty:
+-            self.load_record(self.current_record_id)
++        # Grab-fade covers the rebuild seam (DS §8): the old theme's snapshot
++        # sits on top while everything restyles, then fades out.
++        snapshot = self.centralWidget().grab() if self.isVisible() and not reduce_motion() else None
++        self.setUpdatesEnabled(False)
++        try:
++            self.apply_theme()
++            self.refresh_projects()
++            self.refresh_records()
++            self.refresh_dashboard()
++            self.refresh_todo_marks()
++            self.refresh_todo_list()
++            self.refresh_review()
++            if self.current_record_id and not self.dirty:
++                self.load_record(self.current_record_id)
++        finally:
++            if snapshot is not None:
++                self._fade_from_snapshot(self.centralWidget(), snapshot, role="base")
++            self.setUpdatesEnabled(True)
+ 
+     def update_theme_button(self) -> None:
+         if hasattr(self, "theme_btn"):
+@@ -1590,7 +2264,11 @@ class MainWindow(QMainWindow):
+         if focused_block is not None:
+             focused_block.open_block_find()
+             return
+-        if not self.current_project_id and self.project_list.count():
++        if not self.project_list.count():
++            # No project to search — stay put rather than entering the
++            # workspace with neither a nav item nor a project row selected.
++            return
++        if self.project_list.currentItem() is None:
+             self.project_list.setCurrentRow(0)
+         self.show_workspace()
+         self.record_search.setFocus()
+@@ -1835,7 +2513,7 @@ class MainWindow(QMainWindow):
+         title.setProperty("done", bool(row["done"]))
+         title.setWordWrap(True)
+         priority = QLabel(self.tr.t(row["priority"]))
+-        priority.setStyleSheet(chip_style(self.current_theme(), base_pt()))
++        priority.setObjectName("chip")
+         edit = QPushButton(self.tr.t("edit_todo"))
+         edit.setObjectName("ghost")
+         edit.clicked.connect(lambda _checked=False, todo_id=row["id"]: self.edit_calendar_todo(todo_id))
+@@ -2008,6 +2686,10 @@ class MainWindow(QMainWindow):
+ 
+     def refresh_projects(self) -> None:
+         selected = self.current_project_id
++        # Only highlight the current project row on the workspace page; on
++        # Home/Todos/Review a nav button owns the selection (exactly-one law),
++        # so a rebuild here (theme toggle, sidebar search) must not light a row.
++        on_workspace = hasattr(self, "stack") and self.stack.currentIndex() == 2
+         self.project_list.blockSignals(True)
+         self.project_list.clear()
+         for project in self.storage.list_projects(self.project_search.text()):
+@@ -2015,7 +2697,7 @@ class MainWindow(QMainWindow):
+             item.setData(Qt.UserRole, project["id"])
+             item.setToolTip(project["name"])
+             self.project_list.addItem(item)
+-            if project["id"] == selected:
++            if on_workspace and project["id"] == selected:
+                 self.project_list.setCurrentItem(item)
+         self.project_list.blockSignals(False)
+ 
+@@ -2136,13 +2818,19 @@ class MainWindow(QMainWindow):
+         period = self.period_filter.currentData()
+         tag = self.tag_filter.currentData()
+         records = list(self.storage.list_records(self.current_project_id, self.record_search.text()))
+-        if status_filter:
+-            records = [r for r in records if r["status"] == status_filter]
+         if tag:
+             records = [r for r in records if tag in record_tags(r)]
+         cutoff = self._period_cutoff(period)
+         if cutoff:
+             records = [r for r in records if (r["record_date"] or "") >= cutoff]
++        # Chip counts reflect what each chip would show (post search/tag/period,
++        # pre status) so the visible filter state is always truthful.
++        counts: dict[str, int] = {}
++        for record in records:
++            counts[record["status"]] = counts.get(record["status"], 0) + 1
++        self._update_status_chips(counts, len(records))
++        if status_filter:
++            records = [r for r in records if r["status"] == status_filter]
+         sort_mode = self.sort_combo.currentData() if hasattr(self, "sort_combo") else "date"
+         if sort_mode == "status":
+             records.sort(key=lambda r: (r["record_date"] or "", r["updated_at"] or ""), reverse=True)
+@@ -2153,8 +2841,24 @@ class MainWindow(QMainWindow):
+         else:
+             records.sort(key=lambda r: (r["record_date"] or "", r["updated_at"] or ""), reverse=True)
+ 
+-        if hasattr(self, "clear_filters_btn"):
+-            self.clear_filters_btn.setVisible(self._filters_active())
++        if hasattr(self, "filter_pill"):
++            active = sum(
++                1
++                for on in (
++                    bool(self.record_search.text()),
++                    bool(self.status_filter.currentData()),
++                    bool(self.period_filter.currentData()),
++                    bool(self.tag_filter.currentData()),
++                )
++                if on
++            )
++            self.filter_pill.setText(self.tr.t("filtered_pill").format(count=active))
++            self.filter_pill.setVisible(active > 0)
++        if hasattr(self, "filter_btn"):
++            popover_active = bool(self.period_filter.currentData() or self.tag_filter.currentData())
++            if bool(self.filter_btn.property("active")) != popover_active:
++                self.filter_btn.setProperty("active", popover_active)
++                repolish(self.filter_btn)
+         self.entry_count.setText(self.tr.t("entries_count").format(count=len(records)))
+         if not records:
+             empty = QLabel(self.tr.t("no_entries"), self.entry_container)
+@@ -2200,6 +2904,39 @@ class MainWindow(QMainWindow):
+             or self.tag_filter.currentData()
+         )
+ 
++    def _on_status_chip(self, value: str) -> None:
++        index = self.status_filter.findData(value)
++        if index >= 0 and self.status_filter.currentIndex() != index:
++            self.status_filter.setCurrentIndex(index)  # triggers refresh_records
++        else:
++            self._sync_status_chips()  # re-assert checked state on no-op clicks
++
++    def _sync_status_chips(self) -> None:
++        if not hasattr(self, "status_chips"):
++            return
++        current = self.status_filter.currentData() or ""
++        for value, chip in self.status_chips.items():
++            chip.blockSignals(True)
++            chip.setChecked(value == current)
++            chip.blockSignals(False)
++
++    def _update_status_chips(self, counts: dict[str, int], total: int) -> None:
++        if not hasattr(self, "status_chips"):
++            return
++        current = self.status_filter.currentData() or ""
++        for value, chip in self.status_chips.items():
++            label = self.tr.t("all_status") if not value else self.tr.t(value)
++            n = total if not value else counts.get(value, 0)
++            # Count lives in the tooltip only: an inline count would change the
++            # chip width on every keystroke and jitter the flow layout.
++            chip.setText(label)
++            chip.setToolTip(self.tr.t("entries_count").format(count=n))
++            chip.blockSignals(True)
++            chip.setChecked(value == current)
++            chip.blockSignals(False)
++            if value:
++                repolish(chip)  # [status] tint applies on checked
++
+     def clear_entry_filters(self) -> None:
+         for widget in (self.status_filter, self.period_filter, self.tag_filter):
+             widget.blockSignals(True)
+@@ -2208,6 +2945,7 @@ class MainWindow(QMainWindow):
+         self.record_search.blockSignals(True)
+         self.record_search.clear()
+         self.record_search.blockSignals(False)
++        self._sync_status_chips()
+         self.refresh_records()
+ 
+     def _ensure_record_visible(self, record_id: str) -> None:
+@@ -2287,6 +3025,9 @@ class MainWindow(QMainWindow):
+                     self._highlight_entry(last_record)
+         finally:
+             self._restoring_selection = False
++        # Startup lands on Home: re-assert the exactly-one-selected law so the
++        # restored project row is not highlighted alongside the Home button.
++        self._set_nav("home")
+         # Stay on the dashboard at startup; the workspace selection is ready
+         # the moment the user clicks through.
+         self.show_home()
+@@ -2408,7 +3149,9 @@ class MainWindow(QMainWindow):
+         ):
+             widget.setEnabled(enabled)
+         self.status_badge.setVisible(enabled)
+-        self.entry_no_chip.setVisible(enabled)
++        # Property-styled chip paints a visible empty pill; only show it when
++        # the record actually has an entry number.
++        self.entry_no_chip.setVisible(enabled and bool(self.entry_no_chip.text()))
+         if not enabled:
+             self.lock_banner.setVisible(False)
+ 
+@@ -2563,17 +3306,22 @@ class MainWindow(QMainWindow):
+             year_mismatch = len(entry_no) >= 8 and entry_no[4:8] != (record["record_date"] or "")[:4]
+             if year_mismatch:
+                 self.entry_no_chip.setText("⚠ " + entry_no)
+-                self.entry_no_chip.setStyleSheet(warn_chip_style(self.current_theme(), base_pt()))
++                self.entry_no_chip.setProperty("variant", "warn")
+                 self.entry_no_chip.setToolTip(self.tr.t("entry_no_year_mismatch"))
+             else:
+                 self.entry_no_chip.setText(entry_no)
+-                self.entry_no_chip.setStyleSheet(chip_style(self.current_theme(), base_pt()))
++                self.entry_no_chip.setProperty("variant", "")
+                 self.entry_no_chip.setToolTip("")
+         else:
+             self.entry_no_chip.setText("")
+-            self.entry_no_chip.setStyleSheet("")
++            self.entry_no_chip.setProperty("variant", "")
+             self.entry_no_chip.setToolTip("")
++        self.entry_no_chip.setVisible(bool(entry_no))
++        repolish(self.entry_no_chip)
+         self.update_status_badge()
++        self._refresh_props_summary()
++        if hasattr(self, "assist_panel") and self.assist_panel.isVisible():
++            self.assist_panel.refresh_context()
+         reviewed_at = record["reviewed_at"] if "reviewed_at" in record.keys() else ""
+         self.status_badge.setToolTip(
+             f"{self.tr.t('reviewed_at_label')}: {reviewed_at}" if reviewed_at else ""
+@@ -2784,6 +3532,9 @@ class MainWindow(QMainWindow):
+         self._saving = True
+         try:
+             self._set_save_state("saving", self.tr.t("save_saving"))
++            # The DB row is the truthful pre-save state (_current_status is
++            # already updated by on_status_changed before the save runs).
++            prev_record = self.storage.get_record(self.current_record_id)
+             date_text = self.date_edit.date().toString("yyyy-MM-dd")
+             blocks = [
+                 (widget.block_id, *widget.serialize())
+@@ -2807,6 +3558,13 @@ class MainWindow(QMainWindow):
+             self._set_save_state("saved", self.tr.t("save_ready"))
+             self.update_current_entry_card()
+             self.update_review_badge()
++            # A status or tag change alters what the chips/filters claim to
++            # show — rebuild the list so the visible filter state stays true.
++            if prev_record is not None and (
++                prev_record["status"] != self.status_combo.currentData()
++                or record_tags(prev_record) != parse_tags(self.tags_edit.text())
++            ):
++                self.refresh_records()
+             return True
+         except Exception as exc:
+             self._set_save_state("error", self.tr.t("save_error"))
+@@ -2966,47 +3724,39 @@ class MainWindow(QMainWindow):
+     # --- AI --------------------------------------------------------------
+ 
+     def generate_ai_draft(self) -> None:
+-        self.save_current_record()
+-        if not self.current_record_id:
+-            self._info("ai_draft", "no_record")
+-            return
+-        settings = AISettings(
+-            self.config.config.get("ai_base_url", ""),
+-            self.config.config.get("ai_api_key", ""),
+-            self.config.config.get("ai_model", ""),
+-        )
+-        if not settings.ready:
+-            box = QMessageBox(self)
+-            box.setIcon(QMessageBox.Information)
+-            box.setWindowTitle(self.tr.t("ai_draft"))
+-            box.setText(self.tr.t("ai_not_ready"))
+-            open_settings = box.addButton(self.tr.t("settings"), QMessageBox.ActionRole)
+-            box.addButton(QMessageBox.Close)
+-            box.exec()
+-            if box.clickedButton() is open_settings:
+-                self.open_settings()
+-            return
+-        if QMessageBox.question(self, self.tr.t("ai_draft"), self.tr.t("ai_context")) != QMessageBox.Yes:
+-            return
+-        try:
+-            context = self.storage.record_context_text(self.current_record_id)
+-            self.statusBar().showMessage(self.tr.t("ai_generating"))
+-            self.ai_button.setEnabled(False)
+-            self.start_ai_worker(settings, context, self.current_record_id)
+-        except Exception as exc:
+-            self.ai_button.setEnabled(True)
+-            QMessageBox.critical(self, self.tr.t("ai_draft"), str(exc))
++        # The Assist panel is the AI surface now: provenance pill, context
++        # scope, and a pending-draft card replace the old blind modal flow.
++        self.toggle_assist_panel(True)
+ 
+-    def start_ai_worker(self, settings: AISettings, context: str, record_id: str) -> None:
++    def start_ai_worker(
++        self,
++        settings: AISettings,
++        context: str,
++        record_id: str,
++        on_finished: Any = None,
++        on_error: Any = None,
++    ) -> bool:
+         if self.ai_thread and self.ai_thread.isRunning():
+             self._info("ai_draft", "ai_running")
+-            return
++            return False
++        if on_finished is None:
++            on_finished = lambda result: self.finish_ai_draft(record_id, settings.model, result)
++        if on_error is None:
++            on_error = self.ai_draft_failed
++        # Plain callables connect with emitter-thread affinity; routing through
++        # bound MainWindow methods makes Qt queue the call to the GUI thread
++        # (storage/db and all widgets must only be touched there).
++        self._ai_on_finished = on_finished
++        self._ai_on_error = on_error
+         self.ai_thread = QThread(self)
+         worker = AIWorker(settings, context)
++        # Parentless (moveToThread requires it): hold a reference or Python
++        # GC deletes the C++ worker before the thread's started() runs it.
++        self._ai_worker = worker
+         worker.moveToThread(self.ai_thread)
+         self.ai_thread.started.connect(worker.run)
+-        worker.finished.connect(lambda result: self.finish_ai_draft(record_id, settings.model, result))
+-        worker.error.connect(self.ai_draft_failed)
++        worker.finished.connect(self._dispatch_ai_finished)
++        worker.error.connect(self._dispatch_ai_error)
+         worker.finished.connect(self.ai_thread.quit)
+         worker.error.connect(self.ai_thread.quit)
+         worker.finished.connect(worker.deleteLater)
+@@ -3014,6 +3764,30 @@ class MainWindow(QMainWindow):
+         self.ai_thread.finished.connect(self.ai_thread.deleteLater)
+         self.ai_thread.finished.connect(self.clear_ai_thread)
+         self.ai_thread.start()
++        return True
++
++    def _dispatch_ai_finished(self, result: str) -> None:
++        callback = self._ai_on_finished
++        self._ai_on_finished = None
++        if callback is not None:
++            callback(result)
++
++    def _dispatch_ai_error(self, message: str) -> None:
++        callback = self._ai_on_error
++        self._ai_on_error = None
++        if callback is not None:
++            callback(message)
++
++    def insert_generated_block(self, record_id: str, text: str) -> None:
++        """Insert AI/skeleton output as a NEW block — never overwrite content."""
++        if self.current_record_id == record_id:
++            self.save_current_record()
++        self.storage.add_block(record_id, "text", self.tr.t("ai_draft"), {"text": text})
++        if self.current_record_id == record_id:
++            self.load_record(record_id)
++            if self.block_widgets:
++                widget = self.block_widgets[-1]
++                QTimer.singleShot(0, lambda w=widget: self._focus_block(w))
+ 
+     def ai_draft_failed(self, message: str) -> None:
+         self.ai_button.setEnabled(True)
+@@ -3022,6 +3796,7 @@ class MainWindow(QMainWindow):
+ 
+     def clear_ai_thread(self) -> None:
+         self.ai_thread = None
++        self._ai_worker = None
+ 
+     def _stop_ai_thread(self) -> None:
+         if self.ai_thread and self.ai_thread.isRunning():
+@@ -3031,14 +3806,7 @@ class MainWindow(QMainWindow):
+     def finish_ai_draft(self, record_id: str, model: str, result: str) -> None:
+         self.ai_button.setEnabled(True)
+         self.storage.create_ai_log(record_id, "draft", model, "current record", result)
+-        if self.current_record_id == record_id:
+-            self.save_current_record()  # keep in-flight edits before reloading
+-        self.storage.add_block(record_id, "text", "AI Draft / AI 草稿", {"text": result})
+-        if self.current_record_id == record_id:
+-            self.load_record(record_id)
+-            if self.block_widgets:
+-                widget = self.block_widgets[-1]
+-                QTimer.singleShot(0, lambda w=widget: self._focus_block(w))
++        self.insert_generated_block(record_id, result)
+         self.statusBar().showMessage(self.tr.t("ai_done"), 5000)
+ 
+     def report_export(self, path: Path) -> None:
+@@ -3128,6 +3896,12 @@ class MainWindow(QMainWindow):
+         if dialog.exec() == QDialog.Accepted and dialog.selected_record_id:
+             self.open_entry(dialog.selected_record_id)
+ 
++    def open_command_palette(self) -> None:
++        CommandPalette(self).exec()
++
++    def open_data_folder(self) -> None:
++        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.storage.data_dir)))
++
+     def _info(self, title_key: str, body_key: str) -> None:
+         QMessageBox.information(self, self.tr.t(title_key), self.tr.t(body_key))
+ 
+@@ -3179,11 +3953,16 @@ class MainWindow(QMainWindow):
+ class StatusBadge(QLabel):
+     def __init__(self, text: str = "") -> None:
+         super().__init__(text)
++        self.setObjectName("statusBadge")
+         self.setAlignment(Qt.AlignCenter)
+ 
+     def set_status(self, status: str, label: str, theme: str) -> None:
++        # ``theme`` kept for call-site compatibility; colors now come from the
++        # QSS [status=...] attribute rules so a theme switch restyles for free.
+         self.setText(label)
+-        self.setStyleSheet(badge_style(theme, status, base_pt()))
++        if self.property("status") != status:
++            self.setProperty("status", status)
++            repolish(self)
+ 
+ 
+ class EntryCard(QFrame):
+@@ -3249,11 +4028,11 @@ class EntryCard(QFrame):
+         tags = record_tags(record)
+         for tag in tags[:3]:
+             chip = QLabel("#  " + tag, self.tags_widget)
+-            chip.setStyleSheet(chip_style(theme, base_pt()))
++            chip.setObjectName("chip")
+             self.tags_layout.addWidget(chip)
+         if len(tags) > 3:
+             more = QLabel(f"+{len(tags) - 3}", self.tags_widget)
+-            more.setStyleSheet(chip_style(theme, base_pt()))
++            more.setObjectName("chip")
+             more.setToolTip(", ".join(tags[3:]))
+             self.tags_layout.addWidget(more)
+         self.tags_layout.addStretch(1)
+@@ -3805,26 +4584,181 @@ class AutoHeightTextEdit(QTextEdit):
+         self._sync_height()
+ 
+ 
++class MarkdownLiveHighlighter(QSyntaxHighlighter):
++    """Hide valid Markdown markers while keeping the source text editable."""
++
++    _heading_re = re.compile(r"^(#{1,6})([ \t]+)(.*?)([ \t]+#+[ \t]*)?$")
++    _table_separator_re = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
++
++    def __init__(self, document: QTextDocument) -> None:
++        super().__init__(document)
++        self._hidden = QTextCharFormat()
++        self._hidden.setFontPointSize(0.1)
++        self._hidden.setForeground(QColor(0, 0, 0, 0))
++
++        self._heading_formats: dict[int, QTextCharFormat] = {}
++        for level, scale in {1: 1.65, 2: 1.45, 3: 1.25, 4: 1.12, 5: 1.05, 6: 1.0}.items():
++            fmt = QTextCharFormat()
++            font = QApplication.font()
++            base = font.pointSizeF() if font.pointSizeF() > 0 else 10.0
++            size = base * scale
++            # Weight law: 700 only >= 14.5pt, 600 below (DESIGN_SYSTEM.md §4).
++            fmt.setFontWeight(QFont.Bold if size >= 14.5 else QFont.DemiBold)
++            fmt.setFontPointSize(size)
++            self._heading_formats[level] = fmt
++
++        self._bold = QTextCharFormat()
++        self._bold.setFontWeight(QFont.DemiBold)
++        self._italic = QTextCharFormat()
++        self._italic.setFontItalic(True)
++        self._strike = QTextCharFormat()
++        self._strike.setFontStrikeOut(True)
++        self._code = QTextCharFormat()
++        self._code.setFontFamilies(MONO_FAMILIES)
++        self._code.setBackground(QApplication.palette().alternateBase())
++        self._link = QTextCharFormat()
++        self._link.setForeground(QApplication.palette().link().color())
++        self._link.setFontUnderline(True)
++        self._quote = QTextCharFormat()
++        self._quote.setForeground(QApplication.palette().placeholderText().color())
++
++    def highlightBlock(self, text: str) -> None:
++        stripped = text.lstrip()
++        previous = self.previousBlockState()
++        in_fence = previous == 1
++        fence_marker = self._fence_marker(stripped)
++        if in_fence:
++            if fence_marker:
++                self.setFormat(0, len(text), self._hidden)
++                self.setCurrentBlockState(0)
++            else:
++                self.setFormat(0, len(text), self._code)
++                self.setCurrentBlockState(1)
++            return
++        if fence_marker:
++            self.setCurrentBlockState(1)
++            self.setFormat(0, len(text), self._hidden)
++            return
++        self.setCurrentBlockState(0)
++        self._highlight_table(text, previous)
++        self._highlight_heading(text)
++        self._highlight_quote(text)
++        self._highlight_list_marker(text)
++        self._highlight_delimited(text, r"(?<!\\)(\*\*|__)(\S(?:.*?\S)?)\1", self._bold)
++        self._highlight_delimited(text, r"(?<![\\*])(\*)(?!\*)(\S(?:.*?\S)?)(?<!\*)\1(?!\*)", self._italic)
++        self._highlight_delimited(text, r"(?<![\\\w])(_)(?!_)(\S(?:.*?\S)?)(?<!_)\1(?![\w_])", self._italic)
++        self._highlight_delimited(text, r"(?<!\\)(~~)(\S(?:.*?\S)?)\1", self._strike)
++        self._highlight_links(text)
++        self._highlight_inline_code(text)
++
++    def _fence_marker(self, stripped: str) -> str:
++        if stripped.startswith("```"):
++            return "```"
++        if stripped.startswith("~~~"):
++            return "~~~"
++        return ""
++
++    def _highlight_heading(self, text: str) -> None:
++        match = self._heading_re.match(text)
++        if not match:
++            return
++        marker, space, body, closing = match.groups()
++        level = len(marker)
++        self.setFormat(0, len(marker) + len(space), self._hidden)
++        body_start = len(marker) + len(space)
++        self.setFormat(body_start, len(body), self._heading_formats[level])
++        if closing:
++            self.setFormat(len(text) - len(closing), len(closing), self._hidden)
++
++    def _highlight_quote(self, text: str) -> None:
++        match = re.match(r"^(\s*>[ \t]?)(.*)$", text)
++        if not match:
++            return
++        marker = match.group(1)
++        self.setFormat(0, len(marker), self._hidden)
++        self.setFormat(len(marker), len(text) - len(marker), self._quote)
++
++    def _highlight_list_marker(self, text: str) -> None:
++        match = re.match(r"^(\s*(?:[-+*]|\d+[.)])[ \t]+)(.*)$", text)
++        if match:
++            self.setFormat(0, len(match.group(1)), self._hidden)
++
++    def _highlight_table(self, text: str, previous_state: int) -> None:
++        if self._table_separator_re.match(text):
++            self.setFormat(0, len(text), self._hidden)
++            self.setCurrentBlockState(2)
++            return
++        if self._is_table_row(text) and (previous_state == 2 or self._next_block_is_table_separator()):
++            self._hide_table_pipes(text)
++            if previous_state == 2:
++                self.setCurrentBlockState(2)
++
++    def _next_block_is_table_separator(self) -> bool:
++        block = self.currentBlock()
++        if not block.isValid():
++            return False
++        next_block = block.next()
++        return next_block.isValid() and bool(self._table_separator_re.match(next_block.text()))
++
++    def _is_table_row(self, text: str) -> bool:
++        stripped = text.strip()
++        return "|" in stripped and not self._table_separator_re.match(text) and len(stripped.split("|")) >= 3
++
++    def _hide_table_pipes(self, text: str) -> None:
++        for index, char in enumerate(text):
++            if char == "|" and (index == 0 or text[index - 1] != "\\"):
++                self.setFormat(index, 1, self._hidden)
++
++    def _highlight_links(self, text: str) -> None:
++        for match in re.finditer(r"(!?)\[([^\]\n]+)\]\(([^)\n]+)\)", text):
++            self.setFormat(match.start(), match.start(2) - match.start(), self._hidden)
++            self.setFormat(match.start(2), match.end(2) - match.start(2), self._link)
++            self.setFormat(match.end(2), match.end() - match.end(2), self._hidden)
++
++    def _highlight_delimited(self, text: str, pattern: str, body_format: QTextCharFormat) -> None:
++        for match in re.finditer(pattern, text):
++            marker = match.group(1)
++            body_start = match.start(2)
++            body_end = match.end(2)
++            self.setFormat(match.start(1), len(marker), self._hidden)
++            self.setFormat(body_start, body_end - body_start, body_format)
++            self.setFormat(body_end, len(marker), self._hidden)
++
++    def _highlight_inline_code(self, text: str) -> None:
++        for match in re.finditer(r"(?<!\\)`([^`\n]+)`", text):
++            self.setFormat(match.start(), 1, self._hidden)
++            self.setFormat(match.start(1), match.end(1) - match.start(1), self._code)
++            self.setFormat(match.end(1), 1, self._hidden)
++
++
+ class AttachmentTextEdit(AutoHeightTextEdit):
+-    """Text editor that accepts pasted images and stores Markdown source text."""
++    """Text editor that accepts pasted images and displays Markdown as live preview."""
+ 
+     def __init__(self, paste_image_callback: Any, parent: QWidget | None = None) -> None:
+         super().__init__(parent)
+         self._paste_image_callback = paste_image_callback
++        self._highlighter = MarkdownLiveHighlighter(self.document())
+         self.setAcceptRichText(False)
+ 
++    def set_source_markdown(self, markdown: str) -> None:
++        self.setPlainText(markdown or "")
++        self._sync_height()
++
++    def source_markdown(self) -> str:
++        return self.toPlainText()
++
+     def insertFromMimeData(self, source: Any) -> None:
+         if source.hasImage() and self._paste_image_callback():
+             return
+         if source.hasHtml():
+             markdown = html_to_markdown_source(source.html())
+-            if markdown_contains_table(markdown):
++            if markdown:
+                 self._insert_markdown_paste(markdown)
+                 return
+         super().insertFromMimeData(source)
+ 
+     def _insert_markdown_paste(self, markdown: str) -> None:
+-        current = self.toPlainText()
++        current = self.source_markdown()
+         cursor_position = self.textCursor().position()
+         before = current[:cursor_position]
+         after = current[cursor_position:]
+@@ -4037,14 +4971,13 @@ class BlockWidget(QFrame):
+             self.markdown_tabs.setObjectName("markdownTabs")
+             self.markdown_tabs.setAcceptDrops(False)
+             self.markdown_tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
++            self.markdown_tabs.tabBar().hide()
+             self.editor = AttachmentTextEdit(self.add_clipboard_image_attachment, self)
+             self.editor.setAcceptDrops(False)
+-            self.editor.setPlainText(block_plain_text(self.block_type, self.content))
++            self.editor.set_source_markdown(block_plain_text(self.block_type, self.content))
+             self.editor.textChanged.connect(self.on_changed)
+-            self.editor.textChanged.connect(self.refresh_markdown_preview_if_visible)
+             self.editor.textChanged.connect(self.refresh_heading_jump)
+-            self.markdown_preview = MarkdownPreview(self)
+-            self.markdown_preview.set_source_markdown(self.editor.toPlainText())
++            self.markdown_preview = self.editor
+             self.heading_jump = QComboBox(self)
+             self.heading_jump.setObjectName("headingJump")
+             self.heading_jump.activated.connect(self.jump_to_heading)
+@@ -4056,10 +4989,8 @@ class BlockWidget(QFrame):
+             jump_row.addWidget(self.heading_jump, 1)
+             self.body_layout.addLayout(jump_row)
+             self.build_find_bar()
+-            self.markdown_tabs.addTab(self.editor, self.tr.t("markdown_source"))
+             self.markdown_tabs.addTab(self.markdown_preview, self.tr.t("preview"))
+             self.markdown_tabs.setCurrentWidget(self.markdown_preview)
+-            self.markdown_tabs.currentChanged.connect(self.markdown_tab_changed)
+             self.body_layout.addWidget(self.markdown_tabs)
+             self.refresh_heading_jump()
+             self.final_result = QCheckBox(self.tr.t("final_result"))
+@@ -4127,16 +5058,14 @@ class BlockWidget(QFrame):
+             self.refresh_attachment_preview()
+ 
+     def markdown_tab_changed(self, _index: int) -> None:
+-        if getattr(self, "markdown_tabs", None) is not None and self.markdown_tabs.currentWidget() is self.markdown_preview:
+-            self.refresh_markdown_preview()
++        self.refresh_markdown_preview()
+ 
+     def refresh_markdown_preview_if_visible(self) -> None:
+-        if getattr(self, "markdown_tabs", None) is not None and self.markdown_tabs.currentWidget() is self.markdown_preview:
+-            self.refresh_markdown_preview()
++        self.refresh_markdown_preview()
+ 
+     def refresh_markdown_preview(self) -> None:
+-        if hasattr(self, "markdown_preview") and self.editor is not None:
+-            self.markdown_preview.set_source_markdown(self.editor.toPlainText())
++        if self.editor is not None:
++            self.editor.viewport().update()
+ 
+     def build_find_bar(self) -> None:
+         self.find_bar = QFrame(self)
+@@ -4201,8 +5130,6 @@ class BlockWidget(QFrame):
+     def active_find_editor(self) -> QTextEdit | None:
+         if self.editor is None or not hasattr(self, "markdown_tabs"):
+             return None
+-        if self.markdown_tabs.currentWidget() is self.markdown_preview:
+-            self.refresh_markdown_preview()
+         active = self.markdown_tabs.currentWidget()
+         if isinstance(active, QTextEdit):
+             return active
+@@ -4267,7 +5194,7 @@ class BlockWidget(QFrame):
+     def refresh_heading_jump(self) -> None:
+         if not hasattr(self, "heading_jump") or self.editor is None:
+             return
+-        headings = markdown_heading_positions(self.editor.toPlainText())
++        headings = markdown_heading_positions(self.editor.source_markdown())
+         self.heading_jump.blockSignals(True)
+         self.heading_jump.clear()
+         if headings:
+@@ -4289,7 +5216,7 @@ class BlockWidget(QFrame):
+         if getattr(self, "markdown_tabs", None) is not None:
+             self.markdown_tabs.setCurrentWidget(self.editor)
+         cursor = self.editor.textCursor()
+-        cursor.setPosition(min(position, len(self.editor.toPlainText())))
++        cursor.setPosition(min(position, len(self.editor.source_markdown())))
+         self.editor.setTextCursor(cursor)
+         self.editor.setFocus()
+         self.editor.ensureCursorVisible()
+@@ -4577,7 +5504,7 @@ class BlockWidget(QFrame):
+     def serialize(self) -> tuple[str, dict[str, Any], bool]:
+         if self.effective_block_type == "text":
+             content = {
+-                "text": self.editor.toPlainText(),
++                "text": self.editor.source_markdown(),
+                 "final_result": self.final_result.isChecked(),
+                 "attachments": [row["id"] for row in self.storage.list_block_attachments(self.block_id)],
+             }
+@@ -4919,6 +5846,294 @@ class GlobalSearchDialog(QDialog):
+         self.accept()
+ 
+ 
++class _PaletteHintDelegate(QStyledItemDelegate):
++    """Draws each command's keybinding hint right-aligned in mono (the
++    palette teaches its own accelerators — DESIGN_SYSTEM mono mandate)."""
++
++    def __init__(self, font: QFont, color: QColor, parent: QWidget | None = None) -> None:
++        super().__init__(parent)
++        self._font = font
++        self._color = color
++
++    def paint(self, painter: QPainter, option: Any, index: Any) -> None:
++        super().paint(painter, option, index)
++        hint = index.data(Qt.UserRole + 1)
++        if not hint:
++            return
++        painter.save()
++        painter.setFont(self._font)
++        painter.setPen(self._color)
++        painter.drawText(option.rect.adjusted(0, 0, -12, 0), Qt.AlignRight | Qt.AlignVCenter, str(hint))
++        painter.restore()
++
++
++class _FrozenBackdrop(QWidget):
++    """Frozen-acrylic dim behind the command palette (DESIGN_SYSTEM §3):
++    grab -> 1/8 downscale -> smooth upscale (the blur, no live blur) ->
++    surface/3 tint, faded in over 120ms. Static while the palette is open."""
++
++    def __init__(self, window: "MainWindow") -> None:
++        super().__init__(window)
++        self._pix = self._freeze(window)
++        self.setGeometry(window.rect())
++        effect = QGraphicsOpacityEffect(self)
++        effect.setOpacity(0.0)
++        self.setGraphicsEffect(effect)
++        self.show()
++        self.raise_()
++        theme_animate(effect, b"opacity", 1.0, role="fast", curve="decelerate")
++
++    def _freeze(self, window: "MainWindow") -> QPixmap | None:
++        grab = window.grab()
++        if grab.isNull():
++            return None
++        w = max(1, grab.width() // 8)
++        h = max(1, grab.height() // 8)
++        small = grab.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
++        blurred = small.scaled(grab.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
++        tint = QColor(tokens(window.current_theme())["surface_3"])
++        tint.setAlpha(209)  # ~82% frozen-acrylic tint
++        painter = QPainter(blurred)
++        painter.fillRect(blurred.rect(), tint)
++        painter.end()
++        return blurred
++
++    def paintEvent(self, event: Any) -> None:
++        if self._pix is not None:
++            painter = QPainter(self)
++            painter.drawPixmap(self.rect(), self._pix)
++
++
++class CommandPalette(QDialog):
++    """Ctrl+K launcher (DESIGN_SYSTEM shell spec): navigation, creation,
++    record search, and every maintenance action that used to hide in the
++    header overflow menu. Frameless, E3 shadow, rounded surface/4 chassis."""
++
++    def __init__(self, window: "MainWindow") -> None:
++        super().__init__(window)
++        self.main = window
++        self.tr = window.tr
++        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
++        self.setAttribute(Qt.WA_TranslucentBackground, True)
++        self.setAttribute(Qt.WA_DeleteOnClose, True)  # state is rebuilt each open
++        self.setModal(True)
++        self._backdrop: _FrozenBackdrop | None = None
++
++        t = tokens(window.current_theme())
++        self._muted = QColor(t["text_secondary"])
++        self._faint = QColor(t["text_tertiary"])
++        self._danger = QColor(t["danger_fg"])
++        self._icon_color = t["text_secondary"]
++
++        outer = QVBoxLayout(self)
++        outer.setContentsMargins(24, 24, 24, 24)  # room for the E3 shadow
++        frame = QFrame()
++        frame.setObjectName("paletteFrame")
++        shadow = QGraphicsDropShadowEffect(self)
++        shadow.setBlurRadius(28)
++        shadow.setOffset(0, 8)
++        shadow.setColor(QColor(0, 0, 0, 148 if window.current_theme() == "dark" else 77))
++        frame.setGraphicsEffect(shadow)
++        outer.addWidget(frame)
++
++        lay = QVBoxLayout(frame)
++        lay.setContentsMargins(12, 12, 12, 12)
++        lay.setSpacing(8)
++        self.input = QLineEdit()
++        self.input.setObjectName("searchEdit")
++        self.input.setPlaceholderText(self.tr.t("palette_placeholder"))
++        self.input.installEventFilter(self)
++        lay.addWidget(self.input)
++        self.results = QListWidget()
++        self.results.setItemDelegate(
++            _PaletteHintDelegate(type_ramp("mono", base_pt()), self._faint, self.results)
++        )
++        self.results.itemActivated.connect(self._run_item)
++        self.results.itemClicked.connect(self._run_item)
++        lay.addWidget(self.results, 1)
++
++        self.setFixedSize(608, 468)
++        self._timer = QTimer(self)
++        self._timer.setSingleShot(True)
++        self._timer.setInterval(120)
++        self._timer.timeout.connect(self._refresh)
++        self.input.textChanged.connect(lambda _text: self._timer.start())
++        self._commands = self._build_commands()
++        self._refresh()
++        self.input.setFocus()
++
++    def showEvent(self, event: Any) -> None:
++        super().showEvent(event)
++        parent = self.parentWidget()
++        if parent:
++            if self._backdrop is None:
++                self._backdrop = _FrozenBackdrop(parent)
++            geo = parent.geometry()
++            self.move(
++                geo.x() + (geo.width() - self.width()) // 2,
++                geo.y() + int(geo.height() * 0.14),
++            )
++
++    def closeEvent(self, event: Any) -> None:
++        if self._backdrop is not None:
++            self._backdrop.deleteLater()
++            self._backdrop = None
++        super().closeEvent(event)
++
++    def eventFilter(self, obj: Any, event: Any) -> bool:
++        if obj is self.input and event.type() == QEvent.KeyPress:
++            key = event.key()
++            if key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp):
++                QApplication.sendEvent(self.results, event)
++                return True
++            if key in (Qt.Key_Return, Qt.Key_Enter):
++                self._run_item(self.results.currentItem())
++                return True
++        return super().eventFilter(obj, event)
++
++    def _build_commands(self) -> list[dict[str, Any]]:
++        w = self.main
++        t = self.tr.t
++        new_record_label = t("new_record")
++        if w.current_project_id:
++            row = w.storage.db.execute(
++                "SELECT name FROM projects WHERE id = ?", (w.current_project_id,)
++            ).fetchone()
++            if row:
++                new_record_label = f"{t('new_record')}  ·  {row['name']}"
++        commands: list[dict[str, Any]] = [
++            {"group": t("palette_nav"), "icon": "home", "label": t("home"), "run": w.show_home},
++            {"group": t("palette_nav"), "icon": "check-square", "label": t("todos"), "run": w.show_todos},
++            {"group": t("palette_nav"), "icon": "flag", "label": t("review"), "run": w.show_review},
++        ]
++        for project in w.storage.list_projects():
++            commands.append(
++                {
++                    "group": t("palette_nav"),
++                    "icon": "folder",
++                    "label": f"{t('projects')}  ·  {project['name']}",
++                    "run": (lambda pid=project["id"]: self._open_project(pid)),
++                }
++            )
++        commands += [
++            {"group": t("palette_create"), "icon": "plus", "label": new_record_label, "run": w.new_record, "key": "new_record"},
++            {"group": t("palette_create"), "icon": "plus", "label": t("new_project"), "run": w.new_project, "key": "new_project"},
++            {"group": t("palette_create"), "icon": "plus", "label": t("quick_capture"), "run": w.quick_capture, "key": "quick_capture"},
++            {"group": t("search"), "icon": "search", "label": t("global_search"), "run": w.open_global_search, "key": "global_search"},
++            {"group": t("palette_library"), "icon": "flask", "label": t("samples"), "run": w.open_samples},
++            {"group": t("palette_library"), "icon": "package", "label": t("resources"), "run": w.open_resources},
++            {"group": t("palette_library"), "icon": "copy", "label": t("manage_templates"), "run": w.open_template_manager},
++            {"group": t("palette_library"), "icon": "trash", "label": t("recently_deleted"), "run": w.open_recently_deleted},
++            {"group": t("palette_data"), "icon": "export", "label": t("export"), "run": w.open_export_dialog, "key": "export"},
++            {"group": t("palette_data"), "icon": "package", "label": t("export_data_package"), "run": w.export_package},
++            {"group": t("palette_data"), "icon": "package", "label": t("import_package"), "run": w.import_package},
++            {"group": t("palette_data"), "icon": "history", "label": t("backup_now"), "run": w.backup_now},
++            {"group": t("palette_data"), "icon": "undo", "label": t("restore_backup"), "run": w.restore_backup, "danger": True},
++            {"group": t("palette_data"), "icon": "file", "label": t("diagnostics"), "run": w.export_diagnostics},
++            {"group": t("palette_data"), "icon": "folder", "label": t("open_data_folder"), "run": w.open_data_folder},
++            {"group": t("palette_app"), "icon": "gear", "label": t("settings"), "run": w.open_settings, "key": "settings"},
++            {"group": t("palette_app"), "icon": "panel-right", "label": t("ai_assist"), "run": (lambda: w.toggle_assist_panel()), "key": "ai_assist"},
++            {"group": t("palette_app"), "icon": "moon" if w.current_theme() == "light" else "sun", "label": t("toggle_theme"), "run": w.toggle_theme},
++        ]
++        return commands
++
++    def _open_project(self, project_id: str) -> None:
++        self.main.select_project(project_id)
++        self.main.show_workspace()
++
++    @staticmethod
++    def _score(query: str, text: str) -> int:
++        q = query.lower()
++        s = text.lower()
++        if not q:
++            return 1
++        index = s.find(q)
++        if index >= 0:
++            return 100 - min(index, 50)
++        position = 0
++        for ch in q:
++            position = s.find(ch, position)
++            if position < 0:
++                return -1
++            position += 1
++        return 10
++
++    def _refresh(self) -> None:
++        query = self.input.text().strip()
++        self.results.clear()
++        if query:
++            matched = [
++                (score, cmd)
++                for cmd in self._commands
++                if (score := self._score(query, cmd["label"])) > 0
++            ]
++            matched.sort(key=lambda pair: -pair[0])
++            if matched:
++                self._add_header(self.tr.t("command_palette"))
++                for _score_value, cmd in matched[:12]:
++                    self._add_command(cmd)
++            rows = self.main.storage.search_records(query)[:12]
++            if rows:
++                self._add_header(self.tr.t("records"))
++                for row in rows:
++                    title = row["title"] or self.tr.t("untitled")
++                    entry_no = f"  ·  {row['entry_no']}" if row["entry_no"] else ""
++                    item = QListWidgetItem(
++                        themed_icon("file", self._icon_color),
++                        f"{row['project_name']}  ·  {title}{entry_no}\n"
++                        f"{row['record_date']}  ·  {self.tr.t(row['status'])}",
++                    )
++                    item.setData(Qt.UserRole, lambda rid=row["id"]: self.main.open_entry(rid))
++                    self.results.addItem(item)
++            if not self.results.count():
++                self._add_header(self.tr.t("no_results"))
++        else:
++            group = None
++            for cmd in self._commands:
++                if cmd["group"] != group:
++                    group = cmd["group"]
++                    self._add_header(group)
++                self._add_command(cmd)
++        for row in range(self.results.count()):
++            item = self.results.item(row)
++            if item.flags() & Qt.ItemIsSelectable:
++                self.results.setCurrentItem(item)
++                break
++
++    def _add_header(self, text: str) -> None:
++        item = QListWidgetItem(text)
++        item.setFlags(Qt.NoItemFlags)
++        font = self.results.font()
++        font.setPointSizeF(max(8.0, font.pointSizeF() - 1))
++        font.setWeight(QFont.Weight(600))
++        item.setFont(font)
++        item.setForeground(self._faint)
++        self.results.addItem(item)
++
++    def _add_command(self, cmd: dict[str, Any]) -> None:
++        item = QListWidgetItem(themed_icon(cmd["icon"], self._icon_color), cmd["label"])
++        item.setData(Qt.UserRole, cmd["run"])
++        key = cmd.get("key")
++        if key:
++            seq = self.main.shortcut(key)
++            if seq:
++                item.setData(Qt.UserRole + 1, QKeySequence(seq).toString(QKeySequence.NativeText))
++        if cmd.get("danger"):
++            item.setForeground(self._danger)
++        self.results.addItem(item)
++
++    def _run_item(self, item: QListWidgetItem | None) -> None:
++        if item is None:
++            return
++        run = item.data(Qt.UserRole)
++        if not callable(run):
++            return
++        self.accept()
++        # Run after the modal palette is fully closed so actions that open
++        # their own dialogs never nest inside this exec loop.
++        QTimer.singleShot(0, run)
++
++
+ def block_to_text(title: str, content_json: str) -> str:
+     try:
+         content = json.loads(content_json or "{}")
+@@ -6410,6 +7625,13 @@ class SettingsDialog(QDialog):
+         ai_form.addRow(self.tr.t("ai_base_url"), self.ai_base_url)
+         ai_form.addRow(self.tr.t("ai_api_key"), self.ai_api_key)
+         ai_form.addRow(self.tr.t("ai_model"), self.ai_model)
++        detect = QPushButton(self.tr.t("ai_detect"))
++        detect.setObjectName("ghost")
++        detect.clicked.connect(self._detect_local_models)
++        self.ai_detect_status = QLabel("")
++        self.ai_detect_status.setObjectName("faint")
++        ai_form.addRow("", detect)
++        ai_form.addRow("", self.ai_detect_status)
+         tabs.addTab(ai_tab, self.tr.t("ai_tab"))
+ 
+         # --- shortcuts ---
+@@ -6437,6 +7659,17 @@ class SettingsDialog(QDialog):
+         for key, edit in self.shortcut_edits.items():
+             edit.setKeySequence(QKeySequence(DEFAULT_SHORTCUTS[key]))
+ 
++    def _detect_local_models(self) -> None:
++        models = discover_local_models()
++        if models:
++            first = models[0]
++            self.ai_base_url.setText(first.base_url)
++            self.ai_model.setText(first.model)
++            self.ai_api_key.clear()  # local endpoints are keyless
++            self.ai_detect_status.setText(self.tr.t("ai_models_found").format(count=len(models)))
++        else:
++            self.ai_detect_status.setText(self.tr.t("ai_none_found"))
++
+     def _collect_shortcuts(self) -> dict[str, str]:
+         shortcuts: dict[str, str] = {}
+         for key, edit in self.shortcut_edits.items():

@@ -1,0 +1,89 @@
+2026-08-13T17:04:35 pid=44468 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:13:42 pid=38392 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:16:07 pid=38392 activation_request count=1
+2026-08-13T17:16:07 pid=38392 show_from_tray visible=True minimized=False
+2026-08-13T17:16:39 pid=38784 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:17:22 pid=39644 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:18:16 pid=39572 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:19:12 pid=14332 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:19:52 pid=33052 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:20:16 pid=31836 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:21:10 pid=37436 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:23:32 pid=44672 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:23:45 pid=44672 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:44:39 pid=32584 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:44:55 pid=32584 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:45:37 pid=17120 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:45:53 pid=17120 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:47:14 pid=39944 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:47:31 pid=39944 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:48:00 pid=23996 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:48:17 pid=23996 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:49:13 pid=19828 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:49:22 pid=19828 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:49:50 pid=13536 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:50:07 pid=13536 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:50:24 pid=15668 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:50:41 pid=15668 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:50:45 pid=44224 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:51:02 pid=44224 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:51:04 pid=6996 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:51:21 pid=6996 close_event force_quit=True tray_visible=True visible=True minimized=True
+2026-08-13T17:51:55 pid=42112 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:52:08 pid=42112 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:52:40 pid=40984 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:52:52 pid=40984 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:53:11 pid=27832 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:53:23 pid=27832 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:53:42 pid=33500 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:53:54 pid=33500 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:54:49 pid=14656 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:55:05 pid=14656 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:55:27 pid=43284 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:55:40 pid=43284 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:56:32 pid=37208 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:56:44 pid=37208 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:57:00 pid=43660 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:57:16 pid=43660 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:57:18 pid=40828 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:57:34 pid=40828 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:58:40 pid=13820 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:58:55 pid=13820 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T17:59:32 pid=14700 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T17:59:48 pid=14700 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:00:53 pid=30488 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:01:09 pid=30488 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:01:47 pid=41136 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:02:00 pid=41136 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:02:36 pid=38520 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:02:52 pid=38520 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:04:06 pid=37636 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:04:23 pid=37636 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:05:04 pid=3656 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:05:19 pid=3656 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:05:52 pid=44428 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:06:11 pid=44428 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:06:37 pid=9376 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:06:51 pid=9376 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:07:18 pid=33012 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:07:37 pid=33012 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:08:55 pid=8460 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:09:11 pid=8460 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:10:18 pid=44336 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:10:34 pid=44336 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:11:31 pid=35728 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:11:48 pid=35728 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:12:30 pid=24020 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:12:45 pid=24020 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:13:57 pid=44648 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:14:12 pid=44648 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:14:49 pid=38836 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:15:05 pid=38836 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:15:06 pid=23596 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:15:21 pid=23596 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-13T18:15:23 pid=37756 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-13T18:15:38 pid=37756 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-14T00:21:40 pid=32580 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-14T00:21:56 pid=32580 close_event force_quit=True tray_visible=True visible=True minimized=False
+2026-08-14T00:56:27 pid=45980 activation_server_listening name=LabNotebook-1e581e6b7dee833c37032549adcad3d1
+2026-08-14T00:56:43 pid=45980 close_event force_quit=True tray_visible=True visible=True minimized=False

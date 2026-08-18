@@ -774,7 +774,26 @@ Re-implements the user's three standing asks directly on the reverted tree.
   × dark+light × zh+en (12 PNGs), reviewed; date-field greying, buried fidelity note and
   short migration tree were fixed as a result.
 
-**Not done / next checkpoint:** no PyInstaller rebuild yet (`dist/LabNotebook.exe` is the
-2026-08-17 14:01 binary and predates this work). Increment 11's image annotation feature
-is still absent from this tree — `image_markup.py` exists and is unwired.
+**Not done / next checkpoint:** Increment 11's image annotation feature is still absent from
+this tree — `image_markup.py` exists and is unwired.
+
+## Checkpoint — PyInstaller rebuild (2026-08-18 22:43)
+
+`dist/LabNotebook.exe` now carries increment 12's work; the previous binary was the
+2026-08-17 14:01 build and predated it.
+
+- Build: `python -m PyInstaller --clean --noconfirm LabNotebook.spec`, exit 0.
+- Toolchain: Python 3.11.9, PyInstaller 6.20.0, PySide6 6.11.1, pypdf 6.12.1.
+- Artifact: single-file `dist/LabNotebook.exe`, 75,636,990 bytes (72.1 MiB).
+- SHA-256: `3E311D06C6AD29CEEAB674A69EBC378827890AEC9864383E326211D9E343F8C6`
+
+### Verification
+
+- Pre-build: `compileall` clean; source `--smoke-test` `SMOKE_OK`.
+- Exe `--smoke-test` `SMOKE_OK` (exit 0); exe `--ui-smoke-test` on the `offscreen` QPA exit 0.
+- `scripts/verify_release.ps1` (no `-Rebuild`, so it verified this exact binary) reported
+  `RELEASE_SECURITY_OK` then `RELEASE_VERIFY_OK`. That covers the portable path: the exe is
+  copied to a clean directory and confirmed to create `LabData\lab.db` and
+  `LabNotebook.config.json` beside itself.
+- Temporary smoke data directories under `.tmp/` removed afterwards.
 

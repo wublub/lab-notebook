@@ -6,7 +6,12 @@ import html
 from datetime import date
 from pathlib import Path
 
-from .attachment_render import export_attachment_name, is_presentable_document_ref, render_attachment_pages
+from .attachment_render import (
+    export_attachment_name,
+    is_image_like,
+    is_presentable_document_ref,
+    render_attachment_pages,
+)
 from .export_options import ExportOptions, FigureCounter, attachment_display_name
 from .storage import LabStorage, content_json, tags_to_text
 
@@ -257,7 +262,7 @@ def render_blocks(
                 ref = storage.get_attachment_ref(ref_id)
                 if ref and options.allows_attachment(str(ref["id"])):
                     caption = export_attachment_name(ref, options)
-                    if (ref["mime_type"] or "").startswith("image/"):
+                    if is_image_like(ref, storage.data_dir / ref["stored_path"]):
                         rel = bundle.link_for(ref)
                         lines.extend(render_image_grid([(str(ref["id"]), rel, figures.caption(caption))], options))
                     elif is_presentable_document_ref(ref, storage.data_dir / ref["stored_path"]):
@@ -285,7 +290,7 @@ def render_block_attachments(
         if not options.allows_attachment(str(ref["id"])):
             continue
         caption = export_attachment_name(ref, options)
-        if (ref["mime_type"] or "").startswith("image/"):
+        if is_image_like(ref, storage.data_dir / ref["stored_path"]):
             rel = bundle.link_for(ref)
             images.append((str(ref["id"]), rel, figures.caption(caption)))
         else:

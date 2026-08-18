@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import traceback
+from dataclasses import replace as dataclass_replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -84,7 +85,11 @@ from .diagnostics import export_diagnostic_zip
 from .attachment_render import (
     attachment_page_count,
     is_excel_ref,
+    is_image_like,
+    is_pdf_ref,
     is_presentable_document_ref,
+    is_word_ref,
+    office_converter_status,
     presentation_label,
     render_attachment_preview,
 )
@@ -97,8 +102,18 @@ from .export_options import (
 )
 from .i18n import Translator
 from .icons import icon as themed_icon
-from .markdown_export import export_all_projects_markdown, export_project_markdown, export_record_markdown
-from .labpkg import export_labpkg, import_labpkg_as_copy, inspect_labpkg, merge_labpkg_append
+from .markdown_export import (
+    export_all_projects_markdown,
+    export_project_markdown,
+    export_record_markdown,
+    sanitize_filename,
+)
+from .labpkg import (
+    export_labpkg,
+    import_labpkg_as_copy,
+    inspect_labpkg,
+    merge_labpkg_append,
+)
 from .markdown_utils import html_to_markdown_source, markdown_contains_table, set_markdown_document
 from .report_export import (
     export_all_projects_docx,
@@ -224,6 +239,17 @@ def install_exception_logging(data_dir: Path) -> None:
 def discard_widget(widget: QWidget) -> None:
     widget.hide()
     widget.deleteLater()
+
+
+def _repolish(widget: QWidget) -> None:
+    """Re-evaluate QSS attribute selectors after a dynamic property changed.
+
+    Qt caches the resolved stylesheet per widget, so ``setProperty`` alone
+    leaves a ``[level="warn"]`` rule unapplied until the widget is re-polished.
+    """
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    widget.update()
 
 
 def start_activation_server(data_dir: Path) -> QLocalServer | None:
@@ -1184,7 +1210,9 @@ class MainWindow(QMainWindow):
             self.period_filter.addItem(label, value)
         self.period_filter.currentIndexChanged.connect(self.refresh_records)
         filters.addWidget(self.status_filter, 1)
+        filters.addWidget(self._filter_reset(self.status_filter))
         filters.addWidget(self.period_filter, 1)
+        filters.addWidget(self._filter_reset(self.period_filter))
         layout.addLayout(filters)
 
         filters2 = QHBoxLayout()
@@ -1201,7 +1229,9 @@ class MainWindow(QMainWindow):
         self.tag_filter.addItem(self.tr.t("all_tags"), "")
         self.tag_filter.currentIndexChanged.connect(self.refresh_records)
         filters2.addWidget(self.sort_combo, 1)
+        filters2.addWidget(self._filter_reset(self.sort_combo))
         filters2.addWidget(self.tag_filter, 1)
+        filters2.addWidget(self._filter_reset(self.tag_filter))
         layout.addLayout(filters2)
 
         count_row = QHBoxLayout()
@@ -2130,19 +2160,25 @@ class MainWindow(QMainWindow):
         self.entry_cards = []
         if not self.current_project_id:
             self.entry_count.setText("")
+            self._populate_status_counts([])
+            self._sync_filter_resets()
             return
         self._populate_tag_filter()
         status_filter = self.status_filter.currentData()
         period = self.period_filter.currentData()
         tag = self.tag_filter.currentData()
         records = list(self.storage.list_records(self.current_project_id, self.record_search.text()))
-        if status_filter:
-            records = [r for r in records if r["status"] == status_filter]
+        total = len(records)
         if tag:
             records = [r for r in records if tag in record_tags(r)]
         cutoff = self._period_cutoff(period)
         if cutoff:
             records = [r for r in records if (r["record_date"] or "") >= cutoff]
+        # Status counts are taken here — after search/tag/period, before status
+        # — so every dropdown entry truthfully states what picking it yields.
+        self._populate_status_counts(records)
+        if status_filter:
+            records = [r for r in records if r["status"] == status_filter]
         sort_mode = self.sort_combo.currentData() if hasattr(self, "sort_combo") else "date"
         if sort_mode == "status":
             records.sort(key=lambda r: (r["record_date"] or "", r["updated_at"] or ""), reverse=True)
@@ -2153,9 +2189,21 @@ class MainWindow(QMainWindow):
         else:
             records.sort(key=lambda r: (r["record_date"] or "", r["updated_at"] or ""), reverse=True)
 
+        self._sync_filter_resets()
+        active = self._filters_active()
         if hasattr(self, "clear_filters_btn"):
-            self.clear_filters_btn.setVisible(self._filters_active())
-        self.entry_count.setText(self.tr.t("entries_count").format(count=len(records)))
+            self.clear_filters_btn.setVisible(active)
+            descriptions = self._active_filter_descriptions()
+            self.clear_filters_btn.setToolTip(
+                self.tr.t("clear") + "\n" + self.tr.t("filters_active") + "\n" + "\n".join(descriptions)
+                if descriptions
+                else self.tr.t("clear")
+            )
+        self.entry_count.setText(
+            self.tr.t("filter_summary").format(shown=len(records), total=total)
+            if active
+            else self.tr.t("entries_count").format(count=len(records))
+        )
         if not records:
             empty = QLabel(self.tr.t("no_entries"), self.entry_container)
             empty.setObjectName("faint")
@@ -2199,6 +2247,61 @@ class MainWindow(QMainWindow):
             or self.period_filter.currentData()
             or self.tag_filter.currentData()
         )
+
+    def _filter_reset(self, combo: QComboBox) -> QToolButton:
+        """A per-filter clear next to each dropdown.
+
+        "Clear all" used to be the only exit from any single filter, so
+        dropping the date window also threw away the search text.
+        """
+        if not hasattr(self, "_filter_resets"):
+            self._filter_resets: list[tuple[QComboBox, QToolButton]] = []
+        button = QToolButton()
+        button.setObjectName("filterReset")
+        button.setText("×")
+        button.setToolTip(self.tr.t("clear_this_filter"))
+        button.setVisible(False)
+        button.clicked.connect(lambda _checked=False, target=combo: target.setCurrentIndex(0))
+        self._filter_resets.append((combo, button))
+        return button
+
+    def _sync_filter_resets(self) -> None:
+        for combo, button in getattr(self, "_filter_resets", []):
+            button.setVisible(combo.currentIndex() > 0)
+
+    def _populate_status_counts(self, records: list[Any]) -> None:
+        """Put the resulting entry count on every status option.
+
+        Users had to select a status to discover it matches nothing; the
+        dropdown can just say so.
+        """
+        counts: dict[str, int] = {}
+        for record in records:
+            counts[record["status"]] = counts.get(record["status"], 0) + 1
+        self.status_filter.blockSignals(True)
+        for index in range(self.status_filter.count()):
+            value = str(self.status_filter.itemData(index) or "")
+            label = self.tr.t("all_status") if not value else self.tr.t(value)
+            count = len(records) if not value else counts.get(value, 0)
+            self.status_filter.setItemText(index, f"{label} ({count})")
+        self.status_filter.blockSignals(False)
+
+    def _active_filter_descriptions(self) -> list[str]:
+        """Human-readable lines naming every filter currently narrowing the list."""
+        rows: list[str] = []
+        if self.record_search.text():
+            rows.append(f"{self.tr.t('search')}: {self.record_search.text()}")
+        if self.status_filter.currentData():
+            rows.append(f"{self.tr.t('status')}: {self.tr.t(str(self.status_filter.currentData()))}")
+        period = str(self.period_filter.currentData() or "")
+        if period:
+            cutoff = self._period_cutoff(period)
+            rows.append(f"{self.tr.t('date_range')}: {self.period_filter.currentText()} ({cutoff} →)")
+        if self.tag_filter.currentData():
+            rows.append(f"{self.tr.t('tags')}: #{self.tag_filter.currentData()}")
+        if self.sort_combo.currentIndex() > 0:
+            rows.append(f"{self.tr.t('sort_by')}: {self.sort_combo.currentText()}")
+        return rows
 
     def clear_entry_filters(self) -> None:
         for widget in (self.status_filter, self.period_filter, self.tag_filter):
@@ -2905,63 +3008,79 @@ class MainWindow(QMainWindow):
         )
         if dialog.exec() != QDialog.Accepted:
             return
-        full_records, blocks_by_record = dialog.selection()
+        arguments = dialog.export_arguments()
+        target = self._ask_package_destination(arguments["project_ids"])
+        if target is None:
+            return
         try:
-            path = export_labpkg(
-                self.storage,
-                dialog.current_project_id(),
-                include_resources=dialog.include_resources.isChecked(),
-                include_samples=dialog.include_samples.isChecked(),
-                record_ids=full_records,
-                block_ids_by_record=blocks_by_record,
-            )
+            path = export_labpkg(self.storage, output_path=target, **arguments)
             self.report_export(path)
         except Exception as exc:
             QMessageBox.critical(self, self.tr.t("export_data_package"), str(exc))
+
+    def _ask_package_destination(self, project_ids: list[str]) -> Path | None:
+        """Let the package land on a USB stick or share, not just in exports/.
+
+        A migration package exists to leave this computer; defaulting it into
+        the app's own data folder makes the user hunt for it afterwards.
+        """
+        if len(project_ids) > 1:
+            default_name = "LabNotebook-All-Projects.labpkg"
+        else:
+            project = self.storage.db.execute(
+                "SELECT name FROM projects WHERE id = ?", (project_ids[0] if project_ids else "",)
+            ).fetchone()
+            name = sanitize_filename(str(project["name"])) if project else "LabNotebook"
+            default_name = f"{name}.labpkg"
+        default_dir = self.storage.data_dir / "exports"
+        default_dir.mkdir(parents=True, exist_ok=True)
+        chosen, _filter = QFileDialog.getSaveFileName(
+            self,
+            self.tr.t("package_choose_location"),
+            str(default_dir / default_name),
+            self.tr.t("lab_package_filter"),
+        )
+        if not chosen:
+            return None
+        target = Path(chosen)
+        if target.suffix.lower() != ".labpkg":
+            target = target.with_name(target.name + ".labpkg")
+        return target
 
     def import_package(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(self, self.tr.t("import_package"), "", self.tr.t("lab_package_filter"))
         if not path:
             return
         try:
-            preview = self.package_preview(Path(path))
-            if self.current_project_id:
-                choice = QMessageBox.question(
-                    self,
-                    self.tr.t("import_package"),
-                    preview + "\n\n" + self.tr.t("import_merge_prompt"),
-                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-                    QMessageBox.No,
-                )
-                if choice == QMessageBox.Cancel:
-                    return
-                if choice == QMessageBox.Yes:
-                    project_id = merge_labpkg_append(self.storage, Path(path), self.current_project_id)
-                else:
-                    project_id = import_labpkg_as_copy(self.storage, Path(path))
+            manifest = inspect_labpkg(Path(path))
+        except Exception as exc:
+            QMessageBox.critical(self, self.tr.t("import_package"), str(exc))
+            return
+        target_name = ""
+        if self.current_project_id:
+            row = self.storage.db.execute(
+                "SELECT name FROM projects WHERE id = ?", (self.current_project_id,)
+            ).fetchone()
+            target_name = str(row["name"]) if row else ""
+        dialog = DataPackageImportDialog(
+            self.tr,
+            manifest,
+            bool(self.current_project_id),
+            target_name,
+            self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        try:
+            if dialog.selected_mode() == DataPackageImportDialog.MODE_MERGE:
+                project_id = merge_labpkg_append(self.storage, Path(path), self.current_project_id)
             else:
-                if QMessageBox.question(self, self.tr.t("import_package"), preview + "\n\n" + self.tr.t("import_copy_prompt")) != QMessageBox.Yes:
-                    return
                 project_id = import_labpkg_as_copy(self.storage, Path(path))
             self.refresh_projects()
             self.select_project(project_id)
             self.statusBar().showMessage(self.tr.t("imported"), 5000)
         except Exception as exc:
             QMessageBox.critical(self, self.tr.t("import_package"), str(exc))
-
-    def package_preview(self, path: Path) -> str:
-        manifest = inspect_labpkg(path)
-        rows = [
-            ("package_project", manifest.get("project_name", "")),
-            ("package_scope", self.tr.t(f"package_scope_{manifest.get('selection_scope', 'project')}")),
-            ("package_records", manifest.get("records", 0)),
-            ("package_blocks", manifest.get("blocks", 0)),
-            ("package_attachments", manifest.get("attachments", 0)),
-            ("package_samples", manifest.get("samples", 0)),
-            ("package_resources", manifest.get("resources", 0)),
-            ("package_exported", manifest.get("exported_at", "")),
-        ]
-        return "\n".join(f"{self.tr.t(label)}: {value}" for label, value in rows)
 
     # --- AI --------------------------------------------------------------
 
@@ -5051,6 +5170,18 @@ class AIWorker(QObject):
 
 
 class DataPackageExportDialog(QDialog):
+    """Choose what crosses to the other computer.
+
+    Three explicit scopes replace the old always-on checkbox tree: the tree is
+    only meaningful for a manual pick, and a whole-project or whole-notebook
+    export must never be silently narrowed by whatever the tree happened to
+    hold.
+    """
+
+    SCOPE_SELECTED = "selected"
+    SCOPE_PROJECT = "project"
+    SCOPE_ALL = "all_projects"
+
     def __init__(
         self,
         storage: LabStorage,
@@ -5064,11 +5195,52 @@ class DataPackageExportDialog(QDialog):
         self.tr = translator
         self.current_record_id = current_record_id
         self._syncing = False
+        self.scope_values = [self.SCOPE_SELECTED, self.SCOPE_PROJECT, self.SCOPE_ALL]
+        self._scope = self.SCOPE_SELECTED if current_record_id else self.SCOPE_PROJECT
         self.setWindowTitle(self.tr.t("export_data_package"))
-        self.resize(620, 560)
+        self.resize(640, 720)
 
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 14)
+        root.setSpacing(12)
+        title = QLabel(self.tr.t("export_data_package"))
+        title.setObjectName("dialogTitle")
+        subtitle = QLabel(self.tr.t("package_export_subtitle"))
+        subtitle.setObjectName("dialogSubtitle")
+        subtitle.setWordWrap(True)
+        root.addWidget(title)
+        root.addWidget(subtitle)
+
+        scope_card = QFrame()
+        scope_card.setObjectName("formCard")
+        scope_layout = QVBoxLayout(scope_card)
+        scope_layout.setContentsMargins(14, 12, 14, 14)
+        scope_layout.setSpacing(9)
+        scope_heading = QLabel(self.tr.t("package_export_scope"))
+        scope_heading.setObjectName("formCardTitle")
+        scope_layout.addWidget(scope_heading)
+        self.scope_buttons: list[QPushButton] = []
+        for value, label_key, hint_key in [
+            (self.SCOPE_SELECTED, "package_export_selected_records", "package_export_selected_records_hint"),
+            (self.SCOPE_PROJECT, "package_export_current_project", "package_export_current_project_hint"),
+            (self.SCOPE_ALL, "package_export_all_projects", "package_export_all_projects_hint"),
+        ]:
+            button = QPushButton(self.tr.t(label_key))
+            button.setObjectName("formatTile")
+            button.setCheckable(True)
+            button.setProperty("scopeValue", value)
+            button.clicked.connect(lambda _checked, v=value: self.select_scope(v))
+            hint = QLabel(self.tr.t(hint_key))
+            hint.setObjectName("tileHint")
+            hint.setWordWrap(True)
+            scope_layout.addWidget(button)
+            scope_layout.addWidget(hint)
+            self.scope_buttons.append(button)
+
+        project_row = QHBoxLayout()
+        project_row.setSpacing(8)
+        project_label = QLabel(self.tr.t("package_project"))
+        project_label.setObjectName("muted")
         self.project_combo = QComboBox()
         for project in self.storage.list_projects():
             self.project_combo.addItem(project["name"], project["id"])
@@ -5077,15 +5249,31 @@ class DataPackageExportDialog(QDialog):
             if index >= 0:
                 self.project_combo.setCurrentIndex(index)
         self.project_combo.currentIndexChanged.connect(self.load_tree)
-        form.addRow(self.tr.t("package_project"), self.project_combo)
-        layout.addLayout(form)
+        project_row.addWidget(project_label)
+        project_row.addWidget(self.project_combo, 1)
+        scope_layout.addLayout(project_row)
 
+        self.summary = QLabel("")
+        self.summary.setObjectName("scopeSummary")
+        self.summary.setWordWrap(True)
+        scope_layout.addWidget(self.summary)
+        root.addWidget(scope_card)
+
+        self.selection_card = QFrame()
+        self.selection_card.setObjectName("formCard")
+        selection_layout = QVBoxLayout(self.selection_card)
+        selection_layout.setContentsMargins(14, 12, 14, 14)
+        selection_layout.setSpacing(9)
+        selection_heading = QLabel(self.tr.t("package_selection"))
+        selection_heading.setObjectName("formCardTitle")
+        selection_layout.addWidget(selection_heading)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels([self.tr.t("package_selection")])
+        self.tree.setHeaderHidden(True)
+        self.tree.setMinimumHeight(180)
         self.tree.itemChanged.connect(self.item_changed)
-        layout.addWidget(self.tree, 1)
-
+        selection_layout.addWidget(self.tree, 1)
         controls = QHBoxLayout()
+        controls.setSpacing(8)
         select_all = QPushButton(self.tr.t("select_all"))
         select_all.setObjectName("ghost")
         select_all.clicked.connect(lambda: self.set_all_checked(Qt.Checked))
@@ -5095,23 +5283,90 @@ class DataPackageExportDialog(QDialog):
         controls.addWidget(select_all)
         controls.addWidget(clear)
         controls.addStretch(1)
-        layout.addLayout(controls)
+        selection_layout.addLayout(controls)
+        root.addWidget(self.selection_card, 1)
 
+        extras_card = QFrame()
+        extras_card.setObjectName("formCard")
+        extras_layout = QVBoxLayout(extras_card)
+        extras_layout.setContentsMargins(14, 12, 14, 14)
+        extras_layout.setSpacing(6)
+        extras_heading = QLabel(self.tr.t("export_content"))
+        extras_heading.setObjectName("formCardTitle")
+        extras_layout.addWidget(extras_heading)
         self.include_samples = QCheckBox(self.tr.t("include_project_samples"))
         self.include_samples.setChecked(True)
         self.include_resources = QCheckBox(self.tr.t("include_global_resources"))
         self.include_resources.setChecked(False)
-        layout.addWidget(self.include_samples)
-        layout.addWidget(self.include_resources)
+        extras_layout.addWidget(self.include_samples)
+        extras_layout.addWidget(self.include_resources)
+        hint = QLabel(self.tr.t("package_file_hint"))
+        hint.setObjectName("tileHint")
+        hint.setWordWrap(True)
+        extras_layout.addWidget(hint)
+        root.addWidget(extras_card)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer = QFrame()
+        footer.setObjectName("dialogFooter")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 10, 0, 0)
+        footer_layout.setSpacing(8)
+        footer_layout.addStretch(1)
+        cancel = QPushButton(self.tr.t("cancel"))
+        cancel.setObjectName("ghost")
+        cancel.clicked.connect(self.reject)
+        self.export_btn = QPushButton(self.tr.t("export_run"))
+        self.export_btn.setObjectName("primary")
+        self.export_btn.setDefault(True)
+        self.export_btn.clicked.connect(self.accept)
+        footer_layout.addWidget(cancel)
+        footer_layout.addWidget(self.export_btn)
+        root.addWidget(footer)
+
         self.load_tree()
+        self.select_scope(self._scope)
+
+    # -- scope -----------------------------------------------------------
+
+    def selected_scope(self) -> str:
+        return self._scope
+
+    def select_scope(self, value: str) -> None:
+        self._scope = value if value in self.scope_values else self.SCOPE_PROJECT
+        for button in self.scope_buttons:
+            button.setChecked(str(button.property("scopeValue")) == self._scope)
+        manual = self._scope == self.SCOPE_SELECTED
+        self.selection_card.setVisible(manual)
+        self.project_combo.setEnabled(self._scope != self.SCOPE_ALL)
+        if manual and not any(self.selection()):
+            # The tile promises "only what you tick"; entering the scope with
+            # nothing ticked would deliver a dead export button instead.
+            self.set_all_checked(Qt.Checked)
+        self.refresh_summary()
 
     def current_project_id(self) -> str:
         return self.project_combo.currentData() or ""
+
+    def target_project_ids(self) -> list[str]:
+        if self._scope == self.SCOPE_ALL:
+            return [project["id"] for project in self.storage.list_projects()]
+        return [self.current_project_id()]
+
+    def refresh_summary(self) -> None:
+        project_ids = [pid for pid in self.target_project_ids() if pid]
+        if self._scope == self.SCOPE_SELECTED:
+            full_records, blocks_by_record = self.selection()
+            records = len(set(full_records) | set(blocks_by_record))
+        else:
+            records = sum(len(self.storage.list_records(pid)) for pid in project_ids)
+        self.summary.setText(
+            self.tr.t("package_selection_summary").format(projects=len(project_ids), records=records)
+        )
+        self.summary.setProperty("level", "warn" if records == 0 else "")
+        _repolish(self.summary)
+        self.export_btn.setEnabled(records > 0)
+
+    # -- selection tree ---------------------------------------------------
 
     def _make_checkable(self, item: QTreeWidgetItem, checked: bool = False) -> None:
         item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -5137,9 +5392,14 @@ class DataPackageExportDialog(QDialog):
                 record_item.addChild(block_item)
             self.tree.addTopLevelItem(record_item)
             record_item.setExpanded(checked)
+            if checked:
+                # The pre-ticked entry is the one the user came in with; it
+                # must not be somewhere below the fold.
+                self.tree.scrollToItem(record_item)
         if not self.current_record_id:
             self.set_all_checked(Qt.Checked)
         self._syncing = False
+        self.refresh_summary()
 
     def set_all_checked(self, state: Qt.CheckState) -> None:
         self._syncing = True
@@ -5149,6 +5409,7 @@ class DataPackageExportDialog(QDialog):
             for child_index in range(record_item.childCount()):
                 record_item.child(child_index).setCheckState(0, state)
         self._syncing = False
+        self.refresh_summary()
 
     def item_changed(self, item: QTreeWidgetItem, column: int) -> None:
         if self._syncing or column != 0:
@@ -5170,6 +5431,7 @@ class DataPackageExportDialog(QDialog):
                 else:
                     parent.setCheckState(0, Qt.PartiallyChecked)
         self._syncing = False
+        self.refresh_summary()
 
     def selection(self) -> tuple[list[str], dict[str, list[str]]]:
         full_records: list[str] = []
@@ -5190,12 +5452,194 @@ class DataPackageExportDialog(QDialog):
                 blocks_by_record[record_id] = block_ids
         return full_records, blocks_by_record
 
+    def export_arguments(self) -> dict[str, Any]:
+        """Exactly what export_labpkg should receive for the chosen scope.
+
+        Record/block filters travel only with the manual scope — passing them
+        for a whole-project export would shrink it to whatever the hidden tree
+        still held.
+        """
+        project_ids = [pid for pid in self.target_project_ids() if pid]
+        arguments: dict[str, Any] = {
+            "project_id": project_ids[0] if project_ids else "",
+            "project_ids": project_ids,
+            "include_samples": self.include_samples.isChecked(),
+            "include_resources": self.include_resources.isChecked(),
+        }
+        if self._scope == self.SCOPE_SELECTED:
+            full_records, blocks_by_record = self.selection()
+            arguments["record_ids"] = full_records
+            arguments["block_ids_by_record"] = blocks_by_record
+        return arguments
+
     def accept(self) -> None:
-        full_records, blocks_by_record = self.selection()
-        if not full_records and not blocks_by_record:
+        if self._scope == self.SCOPE_SELECTED:
+            full_records, blocks_by_record = self.selection()
+            if not full_records and not blocks_by_record:
+                QMessageBox.warning(self, self.tr.t("export_data_package"), self.tr.t("package_select_required"))
+                return
+        elif not [pid for pid in self.target_project_ids() if pid]:
             QMessageBox.warning(self, self.tr.t("export_data_package"), self.tr.t("package_select_required"))
             return
         super().accept()
+
+
+class DataPackageImportDialog(QDialog):
+    """Show what a .labpkg holds, then let the user pick how it lands.
+
+    The old flow was a raw manifest dump behind Yes/No/Cancel, where "Yes"
+    silently meant "merge". Import mode is a destructive-ish choice about
+    someone's research data; it deserves named options and a visible integrity
+    guarantee.
+    """
+
+    MODE_COPY = "copy"
+    MODE_MERGE = "merge"
+
+    def __init__(
+        self,
+        translator: Translator,
+        manifest: dict[str, Any],
+        has_target_project: bool,
+        target_project_name: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.tr = translator
+        self.manifest = manifest
+        self.project_count = max(1, int(manifest.get("project_count", 1) or 1))
+        self.multi_project = self.project_count > 1
+        self.merge_allowed = has_target_project and not self.multi_project
+        self._mode = self.MODE_COPY
+        self.setWindowTitle(self.tr.t("import_package"))
+        self.resize(600, 660)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 14)
+        root.setSpacing(12)
+        title = QLabel(self.tr.t("import_package"))
+        title.setObjectName("dialogTitle")
+        subtitle = QLabel(self.tr.t("package_import_subtitle"))
+        subtitle.setObjectName("dialogSubtitle")
+        subtitle.setWordWrap(True)
+        root.addWidget(title)
+        root.addWidget(subtitle)
+
+        facts_card = QFrame()
+        facts_card.setObjectName("formCard")
+        facts = QGridLayout(facts_card)
+        facts.setContentsMargins(14, 12, 14, 14)
+        facts.setHorizontalSpacing(14)
+        facts.setVerticalSpacing(6)
+        heading = QLabel(self.tr.t("package_preview_title"))
+        heading.setObjectName("formCardTitle")
+        facts.addWidget(heading, 0, 0, 1, 2)
+        scope_key = str(manifest.get("selection_scope", "project"))
+        rows = [
+            ("package_project", str(manifest.get("project_name", ""))),
+            ("package_project_count", str(self.project_count)),
+            ("package_scope", self.tr.t(f"package_scope_{scope_key}")),
+            ("package_records", str(manifest.get("records", 0))),
+            ("package_blocks", str(manifest.get("blocks", 0))),
+            ("package_attachments", str(manifest.get("attachments", 0))),
+            ("package_samples", str(manifest.get("samples", 0))),
+            ("package_resources", str(manifest.get("resources", 0))),
+            ("package_exported", str(manifest.get("exported_at", ""))),
+        ]
+        for index, (label_key, value) in enumerate(rows, start=1):
+            name = QLabel(self.tr.t(label_key))
+            name.setObjectName("muted")
+            data = QLabel(value)
+            data.setProperty("mono", "true")
+            data.setWordWrap(True)
+            facts.addWidget(name, index, 0)
+            facts.addWidget(data, index, 1)
+        facts.setColumnStretch(1, 1)
+        root.addWidget(facts_card)
+
+        mode_card = QFrame()
+        mode_card.setObjectName("formCard")
+        mode_layout = QVBoxLayout(mode_card)
+        mode_layout.setContentsMargins(14, 12, 14, 14)
+        mode_layout.setSpacing(9)
+        mode_heading = QLabel(self.tr.t("package_import_mode"))
+        mode_heading.setObjectName("formCardTitle")
+        mode_layout.addWidget(mode_heading)
+        self.mode_buttons: list[QPushButton] = []
+        merge_hint = self.tr.t("package_import_merge_hint")
+        if self.multi_project:
+            merge_hint = self.tr.t("package_multi_project_note")
+        elif not has_target_project:
+            merge_hint = self.tr.t("package_no_target")
+        elif target_project_name:
+            merge_hint = f"{merge_hint} — {target_project_name}"
+        for value, label_key, hint_text in [
+            (self.MODE_COPY, "package_import_copy", self.tr.t("package_import_copy_hint")),
+            (self.MODE_MERGE, "package_import_merge", merge_hint),
+        ]:
+            button = QPushButton(self.tr.t(label_key))
+            button.setObjectName("formatTile")
+            button.setCheckable(True)
+            button.setProperty("modeValue", value)
+            button.clicked.connect(lambda _checked, v=value: self.select_mode(v))
+            hint = QLabel(hint_text)
+            hint.setObjectName("tileHint")
+            hint.setWordWrap(True)
+            if value == self.MODE_MERGE and not self.merge_allowed:
+                button.setEnabled(False)
+                hint.setProperty("muted", "true")
+            mode_layout.addWidget(button)
+            mode_layout.addWidget(hint)
+            self.mode_buttons.append(button)
+        root.addWidget(mode_card)
+
+        integrity = QFrame()
+        integrity.setObjectName("noteCard")
+        integrity.setProperty("level", "info")
+        integrity_layout = QVBoxLayout(integrity)
+        integrity_layout.setContentsMargins(14, 12, 14, 12)
+        integrity_layout.setSpacing(4)
+        integrity_title = QLabel(self.tr.t("package_integrity"))
+        integrity_title.setObjectName("noteText")
+        integrity_font = integrity_title.font()
+        integrity_font.setBold(True)
+        integrity_title.setFont(integrity_font)
+        integrity_text = QLabel(self.tr.t("package_integrity_hint"))
+        integrity_text.setObjectName("noteText")
+        integrity_text.setWordWrap(True)
+        integrity_layout.addWidget(integrity_title)
+        integrity_layout.addWidget(integrity_text)
+        root.addWidget(integrity)
+        root.addStretch(1)
+
+        footer = QFrame()
+        footer.setObjectName("dialogFooter")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 10, 0, 0)
+        footer_layout.setSpacing(8)
+        footer_layout.addStretch(1)
+        cancel = QPushButton(self.tr.t("cancel"))
+        cancel.setObjectName("ghost")
+        cancel.clicked.connect(self.reject)
+        run = QPushButton(self.tr.t("package_import_run"))
+        run.setObjectName("primary")
+        run.setDefault(True)
+        run.clicked.connect(self.accept)
+        footer_layout.addWidget(cancel)
+        footer_layout.addWidget(run)
+        root.addWidget(footer)
+
+        self.select_mode(self.MODE_COPY)
+
+    def select_mode(self, value: str) -> None:
+        if value == self.MODE_MERGE and not self.merge_allowed:
+            return
+        self._mode = value
+        for button in self.mode_buttons:
+            button.setChecked(str(button.property("modeValue")) == value)
+
+    def selected_mode(self) -> str:
+        return self._mode
 
 
 ExportImageInfo = tuple[str, Path, str, str, str]
@@ -5240,6 +5684,40 @@ def _export_records_for_scope(
     return records
 
 
+def _iter_export_attachment_refs(
+    storage: LabStorage,
+    scope: str,
+    current_record_id: str,
+    current_project_id: str,
+    options: ExportOptions,
+):
+    """Yield every attachment the given export scope would walk.
+
+    One traversal shared by the image collector, the file collector and the
+    fidelity counter, so the counts the export dialog promises cannot drift
+    from what the exporter actually visits.
+
+    Yields ``(ref, path, caption, block_id, block_title, record_title)``.
+    """
+    for record in _export_records_for_scope(storage, scope, current_record_id, current_project_id, options):
+        record_title = str(record["title"] or record["record_date"] or "")
+        for block in storage.list_blocks(record["id"]):
+            content = content_json(block)
+            if options.final_results_only and not content.get("final_result"):
+                continue
+            block_title = str(block["title"] or block["type"])
+            if block["type"] == "text" or content.get("final_result"):
+                for ref in storage.list_block_attachments(block["id"]):
+                    yield ref, storage.data_dir / ref["stored_path"], "", str(block["id"]), block_title, record_title
+            elif block["type"] == "attachment":
+                ref_id = content.get("ref_id")
+                ref = storage.get_attachment_ref(ref_id) if ref_id else None
+                if not ref:
+                    continue
+                caption = str(content.get("caption") or block_title)
+                yield ref, storage.data_dir / ref["stored_path"], caption, str(block["id"]), block_title, record_title
+
+
 def collect_export_images(
     storage: LabStorage,
     scope: str,
@@ -5250,27 +5728,13 @@ def collect_export_images(
     if not options.include_attachments:
         return []
     images: list[ExportImageInfo] = []
-
-    def add_ref(ref: Any, caption: object = "", group_id: str = "", group_title: str = "") -> None:
-        if not ref or not str(ref["mime_type"] or "").startswith("image/"):
-            return
-        path = storage.data_dir / ref["stored_path"]
-        if path.exists():
-            images.append((str(ref["id"]), path, str(caption or attachment_display_name(ref)), group_id, group_title))
-
-    for record in _export_records_for_scope(storage, scope, current_record_id, current_project_id, options):
-        for block in storage.list_blocks(record["id"]):
-            content = content_json(block)
-            if options.final_results_only and not content.get("final_result"):
-                continue
-            block_title = str(block["title"] or block["type"])
-            if block["type"] == "text" or content.get("final_result"):
-                for ref in storage.list_block_attachments(block["id"]):
-                    add_ref(ref, group_id=str(block["id"]), group_title=block_title)
-            elif block["type"] == "attachment":
-                ref_id = content.get("ref_id")
-                ref = storage.get_attachment_ref(ref_id) if ref_id else None
-                add_ref(ref, content.get("caption") or block_title, str(block["id"]), block_title)
+    for ref, path, caption, block_id, block_title, _record in _iter_export_attachment_refs(
+        storage, scope, current_record_id, current_project_id, options
+    ):
+        if not is_image_like(ref, path) or not path.exists():
+            continue
+        label = str(caption or attachment_display_name(ref))
+        images.append((str(ref["id"]), path, label, block_id, block_title))
     return images
 
 
@@ -5284,46 +5748,60 @@ def collect_export_attachments(
     if not options.include_attachments:
         return []
     attachments: list[ExportAttachmentInfo] = []
-
-    def add_ref(ref: Any, record_title: str, block_title: str) -> None:
-        if not ref:
-            return
-        if str(ref["mime_type"] or "").startswith("image/"):
-            return
-        path = storage.data_dir / ref["stored_path"]
-        if not path.exists():
-            return
-        ref_id = str(ref["id"])
+    for ref, path, _caption, _block_id, block_title, record_title in _iter_export_attachment_refs(
+        storage, scope, current_record_id, current_project_id, options
+    ):
+        if is_image_like(ref, path) or not path.exists():
+            continue
         page_count = attachment_page_count(path, ref, options) if is_presentable_document_ref(ref, path) else 0
-        label = presentation_label(ref, path)
         attachments.append(
             (
-                ref_id,
+                str(ref["id"]),
                 record_title,
                 block_title,
                 path,
                 str(ref["mime_type"] or ""),
                 attachment_display_name(ref),
                 page_count,
-                label,
+                presentation_label(ref, path),
             )
         )
-
-    for record in _export_records_for_scope(storage, scope, current_record_id, current_project_id, options):
-        record_title = str(record["title"] or record["record_date"] or "")
-        for block in storage.list_blocks(record["id"]):
-            content = content_json(block)
-            if options.final_results_only and not content.get("final_result"):
-                continue
-            block_title = str(block["title"] or block["type"])
-            if block["type"] == "text" or content.get("final_result"):
-                for ref in storage.list_block_attachments(block["id"]):
-                    add_ref(ref, record_title, block_title)
-            elif block["type"] == "attachment":
-                ref_id = content.get("ref_id")
-                ref = storage.get_attachment_ref(ref_id) if ref_id else None
-                add_ref(ref, record_title, block_title)
     return attachments
+
+
+EXPORT_ATTACHMENT_KINDS = ("images", "pdfs", "office", "other")
+
+
+def count_export_attachment_kinds(
+    storage: LabStorage,
+    scope: str,
+    current_record_id: str,
+    current_project_id: str,
+    options: ExportOptions,
+) -> dict[str, int]:
+    """Classify the in-scope attachments without converting anything.
+
+    This runs on every scope / format / date change, so it must stay cheap:
+    ``attachment_page_count`` would boot Word or Excel just to learn a page
+    count, which is not something a live UI hint may cost.
+    """
+    counts = {kind: 0 for kind in EXPORT_ATTACHMENT_KINDS}
+    if not options.include_attachments:
+        return counts
+    for ref, path, _caption, _block_id, _block_title, _record in _iter_export_attachment_refs(
+        storage, scope, current_record_id, current_project_id, options
+    ):
+        if not path.exists() or not options.allows_attachment(str(ref["id"])):
+            continue
+        if is_image_like(ref, path):
+            counts["images"] += 1
+        elif is_pdf_ref(ref) or path.suffix.lower() == ".pdf":
+            counts["pdfs"] += 1
+        elif is_word_ref(ref, path) or is_excel_ref(ref, path):
+            counts["office"] += 1
+        else:
+            counts["other"] += 1
+    return counts
 
 
 def _clamp_export_image_width(value: int) -> int:
@@ -6089,6 +6567,16 @@ class ExportAttachmentOptionsDialog(QDialog):
 
 
 class ExportDialog(QDialog):
+    """Pick what to export, in what shape, and see the outcome before committing.
+
+    The visible controls are a segmented scope picker and format tiles, but the
+    state still lives in two hidden combos: every caller (``open_export_dialog``,
+    ``export_options``) reads ``dialog.scope`` / ``dialog.format``, so the UI can
+    change without touching the export plumbing.
+    """
+
+    _FIDELITY_DEBOUNCE_MS = 150
+
     def __init__(
         self,
         translator: Translator,
@@ -6107,32 +6595,194 @@ class ExportDialog(QDialog):
         self.storage = storage
         self.current_record_id = current_record_id
         self.current_project_id = current_project_id
+        self._custom_dates_initialized = False
         self.setWindowTitle(self.tr.t("export"))
-        self.setMinimumWidth(420)
-        layout = QFormLayout(self)
-        self.scope = QComboBox()
+        self.resize(640, 720)
+        self.setMinimumWidth(560)
+
+        self.default_image_width = EXPORT_A4_IMAGE_WIDTH_PX
+        self.image_widths_by_ref: dict[str, int] = {}
+        self.image_rows: list[list[str]] = []
+        self.attachment_ref_ids: list[str] = []
+        self.attachment_names_by_ref: dict[str, str] = {}
+        self.pdf_pages_by_ref: dict[str, str] = {}
+        self.pdf_crop_by_ref: dict[str, tuple[int, int, int, int]] = {}
+        self.excel_ranges_by_ref: dict[str, str] = {}
+
+        # Hidden state holders: the visible picker writes here, every existing
+        # reader keeps working unchanged.
+        self.scope = QComboBox(self)
+        self.scope.setVisible(False)
         if has_record:
             self.scope.addItem(self.tr.t("current_record"), "record")
         if has_project:
             self.scope.addItem(self.tr.t("current_project"), "project")
         self.scope.addItem(self.tr.t("all_project_records"), "all_projects")
-        if preferred_scope:
-            idx = self.scope.findData(preferred_scope)
-            if idx >= 0:
-                self.scope.setCurrentIndex(idx)
-        self.format = QComboBox()
-        for label, value in [
-            ("Markdown", "markdown"),
-            ("PDF", "pdf"),
-            ("Word/docx", "docx"),
-        ]:
+        self.format = QComboBox(self)
+        self.format.setVisible(False)
+        for label, value in [("PDF", "pdf"), ("Word/docx", "docx"), ("Markdown", "markdown")]:
             self.format.addItem(label, value)
-        if preferred_format:
-            idx = self.format.findData(preferred_format)
-            if idx >= 0:
-                self.format.setCurrentIndex(idx)
-        layout.addRow(self.tr.t("scope"), self.scope)
-        layout.addRow(self.tr.t("format"), self.format)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 14)
+        root.setSpacing(12)
+        title = QLabel(self.tr.t("export"))
+        title.setObjectName("dialogTitle")
+        subtitle = QLabel(self.tr.t("export_dialog_subtitle"))
+        subtitle.setObjectName("dialogSubtitle")
+        subtitle.setWordWrap(True)
+        root.addWidget(title)
+        root.addWidget(subtitle)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 6, 0)
+        body_layout.setSpacing(12)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        body_layout.addWidget(self._build_scope_card())
+        body_layout.addWidget(self._build_format_card())
+        body_layout.addWidget(self._build_content_card())
+        body_layout.addWidget(self._build_refine_card())
+        body_layout.addStretch(1)
+        # The fidelity note is the payoff of every choice above it, so it sits
+        # outside the scroll area: it must never be the thing you scroll to.
+        root.addWidget(self._build_fidelity_card())
+
+        footer = QFrame()
+        footer.setObjectName("dialogFooter")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 10, 0, 0)
+        footer_layout.setSpacing(8)
+        footer_layout.addStretch(1)
+        cancel = QPushButton(self.tr.t("cancel"))
+        cancel.setObjectName("ghost")
+        cancel.clicked.connect(self.reject)
+        self.export_btn = QPushButton(self.tr.t("export_run"))
+        self.export_btn.setObjectName("primary")
+        self.export_btn.setDefault(True)
+        self.export_btn.clicked.connect(self.accept)
+        footer_layout.addWidget(cancel)
+        footer_layout.addWidget(self.export_btn)
+        root.addWidget(footer)
+
+        self._update_timer = QTimer(self)
+        self._update_timer.setSingleShot(True)
+        self._update_timer.setInterval(self._FIDELITY_DEBOUNCE_MS)
+        self._update_timer.timeout.connect(self._update_derived)
+
+        initial_scope = preferred_scope if self.scope.findData(preferred_scope) >= 0 else self.scope.itemData(0)
+        self._select_scope(str(initial_scope or ""), reset_refinements=False)
+        initial_format = preferred_format if self.format.findData(preferred_format) >= 0 else "pdf"
+        self._select_format(str(initial_format))
+        self._update_derived()
+
+    # -- construction helpers ------------------------------------------
+
+    def _card(self, title_key: str) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("formCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(9)
+        heading = QLabel(self.tr.t(title_key))
+        heading.setObjectName("formCardTitle")
+        layout.addWidget(heading)
+        return card, layout
+
+    def _build_scope_card(self) -> QFrame:
+        card, layout = self._card("scope")
+
+        segmented = QFrame()
+        segmented.setObjectName("segmented")
+        seg_layout = QHBoxLayout(segmented)
+        seg_layout.setContentsMargins(3, 3, 3, 3)
+        seg_layout.setSpacing(3)
+        self.scope_buttons: list[QPushButton] = []
+        for index in range(self.scope.count()):
+            value = str(self.scope.itemData(index))
+            button = QPushButton(self.scope.itemText(index))
+            button.setObjectName("segment")
+            button.setCheckable(True)
+            button.setProperty("scopeValue", value)
+            button.clicked.connect(lambda _checked, v=value: self._select_scope(v))
+            seg_layout.addWidget(button, 1)
+            self.scope_buttons.append(button)
+        layout.addWidget(segmented)
+
+        self.date_row = QWidget()
+        dates = QHBoxLayout(self.date_row)
+        dates.setContentsMargins(0, 0, 0, 0)
+        dates.setSpacing(8)
+        self.date_preset = QComboBox()
+        for label_key, value in [
+            ("any_time", "all"),
+            ("this_week", "week"),
+            ("this_month", "month"),
+            ("this_year", "year"),
+            ("custom_range", "custom"),
+        ]:
+            self.date_preset.addItem(self.tr.t(label_key), value)
+        self.date_preset.currentIndexChanged.connect(self.apply_date_preset)
+        self.start_date = QDateEdit()
+        self.start_date.setCalendarPopup(True)
+        self.start_date.setDisplayFormat("yyyy-MM-dd")
+        self.start_date.setDate(QDate.currentDate().addMonths(-1))
+        self.end_date = QDateEdit()
+        self.end_date.setCalendarPopup(True)
+        self.end_date.setDisplayFormat("yyyy-MM-dd")
+        self.end_date.setDate(QDate.currentDate())
+        for widget in (self.start_date, self.end_date):
+            widget.dateChanged.connect(self._schedule_update)
+        date_label = QLabel(self.tr.t("date_range"))
+        date_label.setObjectName("muted")
+        dates.addWidget(date_label)
+        dates.addWidget(self.date_preset, 1)
+        dates.addWidget(self.start_date, 1)
+        dates.addWidget(self.end_date, 1)
+        layout.addWidget(self.date_row)
+
+        self.scope_summary = QLabel("")
+        self.scope_summary.setObjectName("scopeSummary")
+        self.scope_summary.setWordWrap(True)
+        layout.addWidget(self.scope_summary)
+        return card
+
+    def _build_format_card(self) -> QFrame:
+        card, layout = self._card("format")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(4)
+        self.format_buttons: list[QPushButton] = []
+        entries = [
+            ("PDF", "pdf", "format_pdf_hint"),
+            ("Word/docx", "docx", "format_docx_hint"),
+            ("Markdown", "markdown", "format_markdown_hint"),
+        ]
+        for index, (label, value, hint_key) in enumerate(entries):
+            row, column = divmod(index, 2)
+            button = QPushButton(label)
+            button.setObjectName("formatTile")
+            button.setCheckable(True)
+            button.setProperty("formatValue", value)
+            button.clicked.connect(lambda _checked, v=value: self._select_format(v))
+            hint = QLabel(self.tr.t(hint_key))
+            hint.setObjectName("tileHint")
+            hint.setWordWrap(True)
+            grid.addWidget(button, row * 2, column)
+            grid.addWidget(hint, row * 2 + 1, column)
+            self.format_buttons.append(button)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        return card
+
+    def _build_content_card(self) -> QFrame:
+        card, layout = self._card("export_content")
         self.include_attachments = QCheckBox(self.tr.t("include_attachments"))
         self.include_attachments.setChecked(True)
         self.include_todos = QCheckBox(self.tr.t("include_todos"))
@@ -6145,70 +6795,100 @@ class ExportDialog(QDialog):
         self.include_signature.setChecked(True)
         self.bundle_assets = QCheckBox(self.tr.t("bundle_assets"))
         self.bundle_assets.setChecked(True)
-        self.date_preset = QComboBox()
-        for label_key, value in [
-            ("any_time", "all"),
-            ("this_week", "week"),
-            ("this_month", "month"),
-            ("this_year", "year"),
-            ("custom_range", "custom"),
-        ]:
-            self.date_preset.addItem(self.tr.t(label_key), value)
-        self.start_date = QDateEdit()
-        self.start_date.setCalendarPopup(True)
-        self.start_date.setDate(QDate.currentDate().addMonths(-1))
-        self.start_date.setEnabled(False)
-        self.end_date = QDateEdit()
-        self.end_date.setCalendarPopup(True)
-        self.end_date.setDate(QDate.currentDate())
-        self.end_date.setEnabled(False)
-        self.date_preset.currentIndexChanged.connect(self.apply_date_preset)
-        self.default_image_width = EXPORT_A4_IMAGE_WIDTH_PX
-        self.image_widths_by_ref: dict[str, int] = {}
-        self.image_rows: list[list[str]] = []
-        self.attachment_ref_ids: list[str] = []
-        self.attachment_names_by_ref: dict[str, str] = {}
-        self.pdf_pages_by_ref: dict[str, str] = {}
-        self.pdf_crop_by_ref: dict[str, tuple[int, int, int, int]] = {}
-        self.excel_ranges_by_ref: dict[str, str] = {}
-        self.adjust_images = QPushButton(self.tr.t("adjust_images"))
-        self.adjust_images.setObjectName("ghost")
-        self.adjust_images.clicked.connect(self.open_image_resize_dialog)
-        self.adjust_attachments = QPushButton(self.tr.t("export_attachment_options"))
-        self.adjust_attachments.setObjectName("ghost")
-        self.adjust_attachments.clicked.connect(self.open_attachment_options_dialog)
-        layout.addRow("", self.include_attachments)
-        layout.addRow("", self.include_todos)
-        layout.addRow("", self.include_empty)
-        layout.addRow("", self.final_results_only)
-        layout.addRow("", self.include_signature)
-        layout.addRow("", self.bundle_assets)
-        layout.addRow(self.tr.t("date_range"), self.date_preset)
-        layout.addRow(self.tr.t("from_date"), self.start_date)
-        layout.addRow(self.tr.t("to_date"), self.end_date)
-        layout.addRow("", self.adjust_images)
-        layout.addRow("", self.adjust_attachments)
-        self.report_option_widgets = [
+        for box in (
             self.include_attachments,
             self.include_todos,
             self.include_empty,
             self.final_results_only,
             self.include_signature,
-            self.date_preset,
-            self.start_date,
-            self.end_date,
-            self.adjust_images,
-            self.adjust_attachments,
-        ]
-        self.include_attachments.stateChanged.connect(self.update_option_state)
-        self.format.currentIndexChanged.connect(self.update_option_state)
-        self.scope.currentIndexChanged.connect(self.update_option_state)
-        self.apply_date_preset()
-        self.update_option_state()
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+            self.bundle_assets,
+        ):
+            box.toggled.connect(self._schedule_update)
+            layout.addWidget(box)
+        return card
+
+    def _build_refine_card(self) -> QFrame:
+        card, layout = self._card("export_refine")
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.adjust_images = QPushButton(self.tr.t("adjust_images"))
+        self.adjust_images.clicked.connect(self.open_image_resize_dialog)
+        self.adjust_attachments = QPushButton(self.tr.t("export_attachment_options"))
+        self.adjust_attachments.clicked.connect(self.open_attachment_options_dialog)
+        row.addWidget(self.adjust_images, 1)
+        row.addWidget(self.adjust_attachments, 1)
+        layout.addLayout(row)
+        return card
+
+    def _build_fidelity_card(self) -> QFrame:
+        self.note_card = QFrame()
+        self.note_card.setObjectName("noteCard")
+        self.note_card.setProperty("level", "info")
+        layout = QVBoxLayout(self.note_card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(6)
+        heading = QLabel(self.tr.t("export_fidelity_title"))
+        heading.setObjectName("noteText")
+        font = heading.font()
+        font.setBold(True)
+        heading.setFont(font)
+        self.note_text = QLabel("")
+        self.note_text.setObjectName("noteText")
+        self.note_text.setWordWrap(True)
+        layout.addWidget(heading)
+        layout.addWidget(self.note_text)
+        return self.note_card
+
+    # -- state ----------------------------------------------------------
+
+    def _schedule_update(self, *_args: Any) -> None:
+        self._update_timer.start()
+
+    def _select_scope(self, value: str, reset_refinements: bool = True) -> None:
+        index = self.scope.findData(value)
+        if index >= 0:
+            self.scope.setCurrentIndex(index)
+        current = str(self.scope.currentData() or "")
+        for button in self.scope_buttons:
+            button.setChecked(str(button.property("scopeValue")) == current)
+        if reset_refinements:
+            # A per-ref whitelist captured under one scope acts as a filter in
+            # the next one and would silently drop everything it never saw.
+            self.image_widths_by_ref.clear()
+            self.image_rows.clear()
+            self.attachment_ref_ids.clear()
+            self.attachment_names_by_ref.clear()
+            self.pdf_pages_by_ref.clear()
+            self.pdf_crop_by_ref.clear()
+            self.excel_ranges_by_ref.clear()
+        self._custom_dates_initialized = False
+        self._sync_date_controls()
+        self._schedule_update()
+
+    def _select_format(self, value: str) -> None:
+        index = self.format.findData(value)
+        if index >= 0:
+            self.format.setCurrentIndex(index)
+        current = str(self.format.currentData() or "")
+        for button in self.format_buttons:
+            button.setChecked(str(button.property("formatValue")) == current)
+        self.bundle_assets.setEnabled(current == "markdown")
+        self._schedule_update()
+
+    def _sync_date_controls(self) -> None:
+        """Date controls exist exactly when dates change the outcome.
+
+        A greyed-out date field next to "any time" reads as a broken control;
+        the honest answer is that it has nothing to do, so it is not shown.
+        """
+        single_record = self.scope.currentData() == "record"
+        preset = self.date_preset.currentData()
+        self.date_row.setVisible(not single_record)
+        self.date_preset.setEnabled(not single_record)
+        custom = (not single_record) and preset == "custom"
+        for widget in (self.start_date, self.end_date):
+            widget.setVisible(custom)
+            widget.setEnabled(custom)
 
     def apply_date_preset(self) -> None:
         today = QDate.currentDate()
@@ -6222,38 +6902,172 @@ class ExportDialog(QDialog):
         elif preset == "year":
             self.start_date.setDate(QDate(today.year(), 1, 1))
             self.end_date.setDate(QDate(today.year(), 12, 31))
-        custom = preset == "custom" and self.scope.currentData() != "record"
-        self.start_date.setEnabled(custom)
-        self.end_date.setEnabled(custom)
+        elif preset == "custom" and not self._custom_dates_initialized:
+            self._seed_custom_dates()
+        self._sync_date_controls()
+        self._schedule_update()
 
-    def update_option_state(self) -> None:
-        for widget in self.report_option_widgets:
-            widget.setEnabled(True)
-        # A single-entry export ignores date filtering: showing active date
-        # controls would promise a filter that does nothing.
-        if self.scope.currentData() == "record":
-            self.date_preset.setEnabled(False)
-            self.start_date.setEnabled(False)
-            self.end_date.setEnabled(False)
-        self.bundle_assets.setEnabled(self.format.currentData() == "markdown")
-        self.apply_date_preset()
-        image_controls_enabled = self.include_attachments.isChecked()
-        self.adjust_images.setEnabled(image_controls_enabled and self.storage is not None)
-        self.adjust_attachments.setEnabled(image_controls_enabled and self.storage is not None)
+    def _seed_custom_dates(self) -> None:
+        """Open the custom range on the data that actually exists.
 
-    def open_image_resize_dialog(self) -> None:
+        Defaulting to "one month ago → today" makes the user guess; the first
+        and last record dates in the scope are the range they mean.
+        """
+        self._custom_dates_initialized = True
+        dates = sorted(
+            str(record["record_date"] or "")
+            for record in self._matching_export_records(ignore_dates=True)
+            if record["record_date"]
+        )
+        if not dates:
+            return
+        first = QDate.fromString(dates[0], "yyyy-MM-dd")
+        last = QDate.fromString(dates[-1], "yyyy-MM-dd")
+        if first.isValid():
+            self.start_date.setDate(first)
+        if last.isValid():
+            self.end_date.setDate(last)
+
+    def _date_range_valid(self) -> bool:
+        if self.scope.currentData() == "record" or self.date_preset.currentData() == "all":
+            return True
+        return self.start_date.date() <= self.end_date.date()
+
+    def _matching_export_records(self, ignore_dates: bool = False) -> list[Any]:
+        if self.storage is None:
+            return []
+        options = self.export_options()
+        if ignore_dates:
+            options = dataclass_replace(options, start_date="", end_date="")
+        return _export_records_for_scope(
+            self.storage,
+            str(self.scope.currentData() or ""),
+            self.current_record_id,
+            self.current_project_id,
+            options,
+        )
+
+    def _available_counts(self) -> dict[str, int]:
+        """What the scope holds, ignoring the current selection.
+
+        Refine buttons must describe available content; the fidelity note
+        describes the selected subset. Conflating the two makes one of them lie.
+        """
+        if self.storage is None:
+            return {kind: 0 for kind in EXPORT_ATTACHMENT_KINDS}
+        options = dataclass_replace(self.export_options(), include_attachments=True, attachment_ref_ids=[])
+        return count_export_attachment_kinds(
+            self.storage,
+            str(self.scope.currentData() or ""),
+            self.current_record_id,
+            self.current_project_id,
+            options,
+        )
+
+    def _update_derived(self) -> None:
+        valid = self._date_range_valid()
+        records = self._matching_export_records() if valid else []
+        self._update_scope_summary(records, valid)
+        available = self._available_counts()
+        self._update_refine_buttons(available)
+        self._update_fidelity_note()
+        self.export_btn.setEnabled(valid)
+
+    def _update_scope_summary(self, records: list[Any], valid: bool) -> None:
+        if not valid:
+            text, level = self.tr.t("export_date_invalid_hint"), "warn"
+        elif self.scope.currentData() == "record":
+            text, level = self.tr.t("export_scope_summary_one"), ""
+        elif not records:
+            text, level = self.tr.t("export_scope_summary_empty"), "warn"
+        elif self.date_preset.currentData() == "all":
+            text, level = self.tr.t("export_scope_summary_any").format(count=len(records)), ""
+        else:
+            text = self.tr.t("export_scope_summary").format(
+                count=len(records),
+                start=self.start_date.date().toString("yyyy-MM-dd"),
+                end=self.end_date.date().toString("yyyy-MM-dd"),
+            )
+            level = ""
+        self.scope_summary.setText(text)
+        self.scope_summary.setProperty("level", level)
+        _repolish(self.scope_summary)
+
+    def _update_refine_buttons(self, available: dict[str, int]) -> None:
+        image_count = available["images"]
+        file_count = available["pdfs"] + available["office"] + available["other"]
+        enabled = self.include_attachments.isChecked() and self.storage is not None
+        self.adjust_images.setText(
+            self.tr.t("adjust_images_count").format(count=image_count)
+            if image_count
+            else self.tr.t("adjust_images_none")
+        )
+        self.adjust_attachments.setText(
+            self.tr.t("export_attachment_options_count").format(count=file_count)
+            if file_count
+            else self.tr.t("export_attachment_options_none")
+        )
+        self.adjust_images.setEnabled(enabled and image_count > 0)
+        self.adjust_attachments.setEnabled(enabled and file_count > 0)
+
+    def _update_fidelity_note(self) -> None:
         if self.storage is None:
             return
-        if self.scope.currentData() != "record" and self.date_preset.currentData() != "all":
-            if self.start_date.date() > self.end_date.date():
-                QMessageBox.warning(self, self.tr.t("export"), self.tr.t("date_range_invalid"))
-                return
-        images = collect_export_images(
+        fmt = str(self.format.currentData() or "")
+        if not self.include_attachments.isChecked():
+            self._set_note("info", self.tr.t("export_fidelity_no_attachments"))
+            return
+        counts = count_export_attachment_kinds(
             self.storage,
             str(self.scope.currentData() or ""),
             self.current_record_id,
             self.current_project_id,
             self.export_options(),
+        )
+        if sum(counts.values()) == 0:
+            self._set_note("info", self.tr.t("export_fidelity_empty"))
+            return
+        lines = [
+            self.tr.t("export_fidelity_counts").format(
+                images=counts["images"], pdfs=counts["pdfs"], office=counts["office"]
+            )
+        ]
+        if fmt != "pdf":
+            lines.append(self.tr.t("export_fidelity_pdf_only"))
+            self._set_note("info", "\n".join(lines))
+            return
+        level = "ok"
+        if counts["office"]:
+            status = office_converter_status()
+            if status["engine"] == "libreoffice":
+                lines.append(self.tr.t("export_fidelity_engine_libreoffice"))
+            elif status["engine"] == "office":
+                lines.append(self.tr.t("export_fidelity_engine_office"))
+            else:
+                lines.append(self.tr.t("export_fidelity_engine_none"))
+                level = "warn"
+        if level == "ok":
+            lines.append(self.tr.t("export_fidelity_ok"))
+        self._set_note(level, "\n".join(lines))
+
+    def _set_note(self, level: str, text: str) -> None:
+        self.note_text.setText(text)
+        self.note_card.setProperty("level", level)
+        _repolish(self.note_card)
+        for child in self.note_card.findChildren(QLabel):
+            _repolish(child)
+
+    # -- refinement dialogs ---------------------------------------------
+
+    def open_image_resize_dialog(self) -> None:
+        if self.storage is None or not self._date_range_valid():
+            return
+        images = collect_export_images(
+            self.storage,
+            str(self.scope.currentData() or ""),
+            self.current_record_id,
+            self.current_project_id,
+            dataclass_replace(self.export_options(), attachment_ref_ids=[]),
         )
         if not images:
             QMessageBox.information(self, self.tr.t("export_image_preview"), self.tr.t("no_export_images"))
@@ -6268,20 +7082,15 @@ class ExportDialog(QDialog):
         )
         if dialog.exec() == QDialog.Accepted:
             self.image_widths_by_ref, self.image_rows = dialog.normalized_selection()
+            self._schedule_update()
 
     def open_attachment_options_dialog(self) -> None:
-        if self.storage is None:
+        if self.storage is None or not self._date_range_valid():
             return
-        if self.scope.currentData() != "record" and self.date_preset.currentData() != "all":
-            if self.start_date.date() > self.end_date.date():
-                QMessageBox.warning(self, self.tr.t("export"), self.tr.t("date_range_invalid"))
-                return
+        scope = str(self.scope.currentData() or "")
+        unfiltered = dataclass_replace(self.export_options(), attachment_ref_ids=[])
         attachments = collect_export_attachments(
-            self.storage,
-            str(self.scope.currentData() or ""),
-            self.current_record_id,
-            self.current_project_id,
-            self.export_options(),
+            self.storage, scope, self.current_record_id, self.current_project_id, unfiltered
         )
         if not attachments:
             QMessageBox.information(self, self.tr.t("export_attachment_options"), self.tr.t("no_export_attachments"))
@@ -6297,17 +7106,28 @@ class ExportDialog(QDialog):
             self,
         )
         if dialog.exec() == QDialog.Accepted:
-            self.attachment_ref_ids = dialog.selected_ref_ids()
+            selected = list(dialog.selected_ref_ids())
+            # This picker only lists non-image files, but allows_attachment()
+            # treats a non-empty list as a whitelist for *every* attachment.
+            # Without re-adding the figures, confirming this dialog would strip
+            # every image out of the export.
+            image_ids = [
+                image[0]
+                for image in collect_export_images(
+                    self.storage, scope, self.current_record_id, self.current_project_id, unfiltered
+                )
+            ]
+            self.attachment_ref_ids = selected + [rid for rid in image_ids if rid not in selected]
             self.attachment_names_by_ref = dialog.names_by_ref()
             self.pdf_pages_by_ref = dialog.pdf_pages_by_ref()
             self.pdf_crop_by_ref = dialog.pdf_crop_by_ref()
             self.excel_ranges_by_ref = dialog.excel_ranges_by_ref()
+            self._schedule_update()
 
     def accept(self) -> None:
-        if self.scope.currentData() != "record" and self.date_preset.currentData() != "all":
-            if self.start_date.date() > self.end_date.date():
-                QMessageBox.warning(self, self.tr.t("export"), self.tr.t("date_range_invalid"))
-                return
+        if not self._date_range_valid():
+            QMessageBox.warning(self, self.tr.t("export"), self.tr.t("date_range_invalid"))
+            return
         super().accept()
 
     def export_options(self) -> ExportOptions:

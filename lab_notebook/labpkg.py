@@ -34,12 +34,31 @@ def export_labpkg(
     record_ids: list[str] | None = None,
     block_ids_by_record: dict[str, list[str]] | None = None,
     include_samples: bool = True,
+    project_ids: list[str] | None = None,
 ) -> Path:
-    project = storage.db.execute("SELECT * FROM projects WHERE id = ? AND deleted_at IS NULL", (project_id,)).fetchone()
-    if not project:
+    """Write a .labpkg carrying one or several projects.
+
+    ``project_ids`` packs multiple projects into one file; each keeps its own
+    identity so the import side can restore them as separate projects instead
+    of a flattened blob. Record/block filters only apply to a single-project
+    export — narrowing a whole-notebook package would silently lose data.
+    """
+    targets = [pid for pid in (project_ids or [project_id]) if pid]
+    if not targets:
         raise ValueError("Project not found")
+    multi_project = len(targets) > 1
+    projects = []
+    for pid in targets:
+        row = storage.db.execute(
+            "SELECT * FROM projects WHERE id = ? AND deleted_at IS NULL", (pid,)
+        ).fetchone()
+        if not row:
+            raise ValueError("Project not found")
+        projects.append(row)
+    project = projects[0]
     if output_path is None:
-        output_path = storage.data_dir / "exports" / f"{sanitize_filename(project['name'])}-{project_id[:8]}.labpkg"
+        stem = "LabNotebook-All-Projects" if multi_project else f"{sanitize_filename(project['name'])}-{targets[0][:8]}"
+        output_path = storage.data_dir / "exports" / f"{stem}.labpkg"
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     records = []
@@ -47,66 +66,78 @@ def export_labpkg(
     attachment_files: dict[str, Path] = {}
     selected_full_records = set(record_ids or [])
     selected_blocks = {record_id: set(block_ids) for record_id, block_ids in (block_ids_by_record or {}).items()}
-    filtered_export = record_ids is not None or block_ids_by_record is not None
-    for record in storage.list_records(project_id):
-        all_blocks = [dict(row) for row in storage.list_blocks(record["id"])]
-        if not filtered_export:
-            blocks = all_blocks
-        elif record["id"] in selected_full_records:
-            blocks = all_blocks
-        elif record["id"] in selected_blocks:
-            wanted = selected_blocks[record["id"]]
-            blocks = [block for block in all_blocks if block["id"] in wanted]
-        else:
-            continue
-        if filtered_export and not blocks and record["id"] not in selected_full_records:
-            continue
-        block_ids = {block["id"] for block in blocks}
-        refs = storage.db.execute(
-            """
-            SELECT r.*, blob.stored_path, blob.original_name, blob.mime_type, blob.size_bytes, blob.sha256
-            FROM attachment_refs r
-            JOIN attachment_blobs blob ON blob.id = r.blob_id
-            JOIN blocks blk ON blk.id = r.block_id
-            WHERE r.record_id = ? AND r.deleted_at IS NULL AND blk.deleted_at IS NULL
-            ORDER BY blk.sort_order ASC, r.sort_order ASC, r.created_at ASC, r.id ASC
-            """,
-            (record["id"],),
-        ).fetchall()
-        for ref in refs:
-            if ref["block_id"] not in block_ids:
+    filtered_export = not multi_project and (record_ids is not None or block_ids_by_record is not None)
+    for target_project in projects:
+        for record in storage.list_records(target_project["id"]):
+            all_blocks = [dict(row) for row in storage.list_blocks(record["id"])]
+            if not filtered_export:
+                blocks = all_blocks
+            elif record["id"] in selected_full_records:
+                blocks = all_blocks
+            elif record["id"] in selected_blocks:
+                wanted = selected_blocks[record["id"]]
+                blocks = [block for block in all_blocks if block["id"] in wanted]
+            else:
                 continue
-            ref_dict = dict(ref)
-            ref_dict.pop("source_path", None)
-            ref_dict["upload_name"] = attachment_base_name(ref)
-            stored_path = normalize_stored_path(str(ref_dict["stored_path"]))
-            abs_path = storage.data_dir / stored_path
-            if not abs_path.exists():
-                raise ValueError(f"Attachment file missing: {stored_path}")
-            if hash_file(abs_path) != ref_dict.get("sha256"):
-                raise ValueError(f"Attachment file hash mismatch: {stored_path}")
-            ref_dict["stored_path"] = stored_path
-            attachment_refs.append(ref_dict)
-            attachment_files[stored_path] = abs_path
-        records.append({"record": dict(record), "blocks": blocks})
+            if filtered_export and not blocks and record["id"] not in selected_full_records:
+                continue
+            block_ids = {block["id"] for block in blocks}
+            refs = storage.db.execute(
+                """
+                SELECT r.*, blob.stored_path, blob.original_name, blob.mime_type, blob.size_bytes, blob.sha256
+                FROM attachment_refs r
+                JOIN attachment_blobs blob ON blob.id = r.blob_id
+                JOIN blocks blk ON blk.id = r.block_id
+                WHERE r.record_id = ? AND r.deleted_at IS NULL AND blk.deleted_at IS NULL
+                ORDER BY blk.sort_order ASC, r.sort_order ASC, r.created_at ASC, r.id ASC
+                """,
+                (record["id"],),
+            ).fetchall()
+            for ref in refs:
+                if ref["block_id"] not in block_ids:
+                    continue
+                ref_dict = dict(ref)
+                ref_dict.pop("source_path", None)
+                ref_dict["upload_name"] = attachment_base_name(ref)
+                stored_path = normalize_stored_path(str(ref_dict["stored_path"]))
+                abs_path = storage.data_dir / stored_path
+                if not abs_path.exists():
+                    raise ValueError(f"Attachment file missing: {stored_path}")
+                if hash_file(abs_path) != ref_dict.get("sha256"):
+                    raise ValueError(f"Attachment file hash mismatch: {stored_path}")
+                ref_dict["stored_path"] = stored_path
+                attachment_refs.append(ref_dict)
+                attachment_files[stored_path] = abs_path
+            records.append({"record": dict(record), "blocks": blocks})
 
-    samples = [dict(row) for row in storage.list_samples(project_id)] if include_samples else []
+    samples = []
+    if include_samples:
+        for target_project in projects:
+            samples.extend(dict(row) for row in storage.list_samples(target_project["id"]))
     resources = [dict(row) for row in storage.list_resources()] if include_resources else []
+    if multi_project:
+        selection_scope = "all_projects"
+    elif filtered_export:
+        selection_scope = "selected"
+    else:
+        selection_scope = "project"
     payload = {
         "manifest": {
             "package_version": PACKAGE_VERSION,
             "exported_at": now_iso(),
-            "project_id": project_id,
-            "project_name": project["name"],
+            "project_id": targets[0],
+            "project_name": project["name"] if not multi_project else ", ".join(p["name"] for p in projects),
+            "project_count": len(projects),
             "records": len(records),
             "blocks": sum(len(item["blocks"]) for item in records),
             "attachments": len(attachment_refs),
             "samples": len(samples),
             "resources": len(resources),
             "resources_scope": "global" if include_resources else "none",
-            "selection_scope": "selected" if filtered_export else "project",
+            "selection_scope": selection_scope,
         },
         "project": dict(project),
+        "projects": [dict(row) for row in projects],
         "records": records,
         "attachment_refs": attachment_refs,
         "samples": samples,
@@ -119,9 +150,23 @@ def export_labpkg(
         for stored_path, abs_path in attachment_files.items():
             zf.write(abs_path, attachment_member_name(stored_path))
 
-    storage.audit("export", "project", project_id, f"LABPKG: {output_path}")
+    for target_project in projects:
+        storage.audit("export", "project", target_project["id"], f"LABPKG: {output_path}")
     storage.db.commit()
     return output_path
+
+
+def payload_projects(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every project inside a package.
+
+    Packages written before multi-project support only carry ``project``; the
+    two shapes must import through exactly one code path.
+    """
+    projects = [dict(item) for item in (payload.get("projects") or []) if item]
+    if projects:
+        return projects
+    single = payload.get("project")
+    return [dict(single)] if single else []
 
 
 def inspect_labpkg(path: Path) -> dict[str, Any]:
@@ -158,6 +203,10 @@ def merge_labpkg_append(storage: LabStorage, path: Path, target_project_id: str)
     with zipfile.ZipFile(path, "r") as zf:
         payload = json.loads(zf.read("project.json").decode("utf-8"))
         _check_package_version(payload.get("manifest", {}))
+        if len(payload_projects(payload)) > 1:
+            # Merging several packaged projects into one target would destroy
+            # exactly the boundaries the package exists to carry across.
+            raise ValueError("A multi-project package cannot be merged into a single project.")
         with tempfile.TemporaryDirectory(prefix="LabNotebookImport-") as tmp:
             tmp_path = Path(tmp)
             extract_labpkg_files(zf, payload, tmp_path)
@@ -236,37 +285,56 @@ def _import_payload(
     extracted_dir: Path,
     target_project_id: str | None = None,
 ) -> str:
-    old_project = payload["project"]
+    old_projects = payload_projects(payload)
+    if not old_projects:
+        raise ValueError("Package contains no project.")
+    if target_project_id and len(old_projects) > 1:
+        raise ValueError("A multi-project package cannot be merged into a single project.")
     id_map: dict[str, str] = {}
     ts = now_iso()
     suffix = datetime.now().strftime("%Y-%m-%d %H:%M")
-    new_project_id = target_project_id or new_id()
-    id_map[old_project["id"]] = new_project_id
+    project_ids: list[str] = []
+    for old_project in old_projects:
+        new_project_id = target_project_id or new_id()
+        id_map[old_project["id"]] = new_project_id
+        project_ids.append(new_project_id)
+    first_project_id = project_ids[0]
+
+    def project_for(old_project_id: object) -> str:
+        """Local project a packaged row belongs to.
+
+        Legacy single-project packages may carry rows whose project_id was
+        never remapped; those still belong to the one project in the package.
+        """
+        return id_map.get(str(old_project_id or ""), first_project_id)
 
     with storage.transaction():
         if not target_project_id:
-            storage.db.execute(
-                """
-                INSERT INTO projects(id, name, description, status, tags_json, created_at, updated_at, deleted_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-                """,
-                (
-                    new_project_id,
-                    f"{old_project['name']} (Imported {suffix})",
-                    old_project.get("description", ""),
-                    old_project.get("status", "active"),
-                    old_project.get("tags_json", "[]"),
-                    ts,
-                    ts,
-                ),
-            )
-            storage.audit("import", "project", new_project_id, "labpkg copy")
+            for old_project in old_projects:
+                new_project_id = id_map[old_project["id"]]
+                storage.db.execute(
+                    """
+                    INSERT INTO projects(id, name, description, status, tags_json, created_at, updated_at, deleted_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        new_project_id,
+                        f"{old_project['name']} (Imported {suffix})",
+                        old_project.get("description", ""),
+                        old_project.get("status", "active"),
+                        old_project.get("tags_json", "[]"),
+                        ts,
+                        ts,
+                    ),
+                )
+                storage.audit("import", "project", new_project_id, "labpkg copy")
         else:
-            storage.audit("merge", "project", new_project_id, "labpkg append")
+            storage.audit("merge", "project", first_project_id, "labpkg append")
 
         for item in payload.get("records", []):
             old_record = item["record"]
             new_record_id = new_id()
+            record_project_id = target_project_id or project_for(old_record.get("project_id"))
             id_map[old_record["id"]] = new_record_id
             entry_no = str(old_record.get("entry_no", "") or "")
             if entry_no:
@@ -288,7 +356,7 @@ def _import_payload(
                 """,
                 (
                     new_record_id,
-                    new_project_id,
+                    record_project_id,
                     old_record["title"],
                     old_record.get("status", "draft"),
                     old_record.get("tags_json", "[]"),
@@ -323,6 +391,7 @@ def _import_payload(
                 )
 
         for sample in payload.get("samples", []):
+            sample_project_id = target_project_id or project_for(sample.get("project_id"))
             if target_project_id:
                 # Merging into an existing project: don't duplicate samples
                 # that are already there (re-imports of the same package).
@@ -332,7 +401,7 @@ def _import_payload(
                     WHERE project_id = ? AND sample_no = ? AND name = ? AND deleted_at IS NULL
                     LIMIT 1
                     """,
-                    (new_project_id, sample.get("sample_no", ""), sample.get("name", "")),
+                    (sample_project_id, sample.get("sample_no", ""), sample.get("name", "")),
                 ).fetchone()
                 if exists:
                     continue
@@ -344,7 +413,7 @@ def _import_payload(
                 """,
                 (
                     sample_id,
-                    new_project_id,
+                    sample_project_id,
                     sample.get("sample_no", ""),
                     sample.get("name", ""),
                     sample.get("sample_type", ""),
@@ -421,7 +490,9 @@ def _import_payload(
                     (json.dumps(content, ensure_ascii=False), ts, block["id"]),
                 )
 
-    return new_project_id
+    # Selecting a project after import needs a single id; the first packaged
+    # project is the one the user was looking at when they exported.
+    return first_project_id
 
 
 def _bump_entry_seq(storage: LabStorage, entry_no: str) -> None:

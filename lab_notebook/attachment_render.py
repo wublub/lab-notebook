@@ -51,6 +51,27 @@ def is_image_ref(ref: Any) -> bool:
     return ref_mime(ref).startswith("image/")
 
 
+_IMAGE_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".jfif", ".gif", ".bmp", ".webp",
+    ".tif", ".tiff", ".ico", ".svg",
+}
+
+
+def is_image_like(ref: Any, path: Path | None = None) -> bool:
+    """Treat a file as a figure even when its stored MIME type is generic.
+
+    Attachments dropped in from some sources land with
+    ``application/octet-stream``; keying only on MIME would push a .png down
+    the "other file" path and drop it out of the image layout entirely.
+    """
+    if is_image_ref(ref):
+        return True
+    suffixes = {Path(ref_original_name(ref)).suffix.lower()}
+    if path is not None:
+        suffixes.add(path.suffix.lower())
+    return bool(suffixes & _IMAGE_EXTENSIONS)
+
+
 def is_pdf_ref(ref: Any) -> bool:
     return ref_mime(ref) == "application/pdf" or Path(ref_original_name(ref)).suffix.lower() == ".pdf"
 
@@ -142,6 +163,80 @@ def pdf_page_count(path: Path) -> int:
     return max(0, int(document.pageCount()))
 
 
+def _libreoffice_executable() -> str:
+    """Path of a usable LibreOffice CLI, or "" when none is installed.
+
+    Shared by the converter and by ``office_converter_status`` so the note the
+    user reads before exporting cannot disagree with what actually runs.
+    """
+    candidates = ["soffice", "libreoffice"]
+    if os.name == "nt":
+        candidates.extend(
+            [
+                r"C:\Program Files\LibreOffice\program\soffice.exe",
+                r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+            ]
+        )
+    return next((candidate for candidate in candidates if shutil.which(candidate) or Path(candidate).exists()), "")
+
+
+def _com_app_installed(prog_id: str) -> bool:
+    """Is an Office COM automation server registered on this machine?
+
+    Reads the local registry only — launching the app to find out costs
+    seconds and pops a process, which is unacceptable for a UI hint.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover - non-Windows
+        return False
+    for key in (rf"{prog_id}\CLSID", prog_id):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, key):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+_CONVERTER_STATUS: dict[str, Any] = {}
+
+
+def office_converter_status(refresh: bool = False) -> dict[str, Any]:
+    """What will convert Word/Excel attachments on this machine.
+
+    Purely local probing: a CLI lookup on PATH plus two registry reads. No
+    network, no telemetry, nothing leaves the computer.
+
+    ``engine`` names the converter that will actually run first, matching the
+    priority order in :func:`convert_office_to_pdf`.
+    """
+    if _CONVERTER_STATUS and not refresh:
+        return dict(_CONVERTER_STATUS)
+    libreoffice = _libreoffice_executable()
+    word = _com_app_installed("Word.Application")
+    excel = _com_app_installed("Excel.Application")
+    if libreoffice:
+        engine = "libreoffice"
+    elif word or excel:
+        engine = "office"
+    else:
+        engine = "none"
+    status = {
+        "engine": engine,
+        "libreoffice": bool(libreoffice),
+        "libreoffice_path": libreoffice,
+        "word": word,
+        "excel": excel,
+        "high_fidelity": engine != "none",
+    }
+    _CONVERTER_STATUS.clear()
+    _CONVERTER_STATUS.update(status)
+    return dict(status)
+
+
 def convert_office_to_pdf(path: Path, ref: Any | None = None, options: ExportOptions | None = None) -> Path | None:
     if not path.exists():
         return None
@@ -201,15 +296,7 @@ def _convert_office_via_libreoffice(
     _ref: Any | None = None,
     _options: ExportOptions | None = None,
 ) -> bool:
-    candidates = ["soffice", "libreoffice"]
-    if os.name == "nt":
-        candidates.extend(
-            [
-                r"C:\Program Files\LibreOffice\program\soffice.exe",
-                r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-            ]
-        )
-    exe = next((candidate for candidate in candidates if shutil.which(candidate) or Path(candidate).exists()), "")
+    exe = _libreoffice_executable()
     if not exe:
         return False
     with tempfile.TemporaryDirectory(prefix="LabNotebookOffice-") as tmp_name:

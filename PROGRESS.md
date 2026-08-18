@@ -644,3 +644,137 @@ Scope: user reported that the "选择要迁移的数据" tree inside the manual-
   checks: passed.
 - PyInstaller build from LabNotebook.spec: passed; packaged dist/LabNotebook.exe
   --smoke-test and --ui-smoke-test: exit code 0.
+
+---
+
+## 2026-08-18 — GROUND TRUTH CORRECTION (read this before trusting the entries above)
+
+Everything from "2026-07-04 — Implementation" through Increment 11 describes work that
+is **not in this source tree**. On 2026-08-17 20:44 the working tree was reverted:
+`main.py`, `theme.py`, `i18n.py`, `icons.py`, `ai_client.py`, `config.py`, `storage.py`,
+`labpkg.py`, `report_export.py`, `markdown_export.py`, `attachment_render.py` and
+`export_options.py` all went back to the "Initial commit" state, which predates the
+UI redesign.
+
+Measured against the surviving bytecode in `lab_notebook/__pycache__/*.pyc` (the only
+artifact of the newer sources; `main.cpython-311.pyc` is dated 2026-08-17 13:59):
+
+| module | code objects matching the newer bytecode |
+|---|---|
+| storage | 94% · markdown_export 91% · export_options 88% |
+| report_export | 73% · labpkg 70% · config 58% |
+| main | 56% (205 of 710 objects missing, 105 differing) |
+| attachment_render | 47% · icons 37% · theme 36% · ai_client 22% |
+
+Concretely: `theme.py` is the pre-redesign "Pro Slate" palette (`#4c8dff`, no
+Graphite/Lab Paper tokens), `icons.py` has 21 glyphs not 52, and `i18n.py` was missing
+104 keys. Line references in older entries (e.g. "main.py:7358") do not resolve.
+
+**Decision (user, 2026-08-18): do not recover — re-implement against the current tree.**
+A partial bytecode reconstruction exists at `.tmp/main_recovered.py` (63.7% of objects)
+and is abandoned, not deleted.
+
+---
+
+## 2026-08-18 — Increment 12: export scope/filter humanization, PDF source fidelity, cross-PC migration
+
+Re-implements the user's three standing asks directly on the reverted tree.
+
+### Ground truth established by measurement (not assumption)
+
+- **PDF attachment fidelity already worked** in this tree. A record carrying PNG + PDF +
+  .docx + .xlsx exports to a 5-page PDF with **5 embedded font programs, exactly 1 image
+  XObject (the PNG), and all four body/PDF/Word/Excel tokens extractable as text**. Office
+  attachments route through `attachment_pdf_path` → `convert_office_to_pdf` → pypdf page
+  merge, so they stay vector. Probe: `.tmp/test_export_fidelity.py`.
+- **The offscreen QPA was the real "text became a picture" defect.** Same record under
+  `QT_QPA_PLATFORM=offscreen`: 1 font program, 91 extractable characters, body text lost.
+  `ensure_pdf_app()` forced offscreen whenever no QGuiApplication existed, so every
+  CLI/headless export silently rasterized.
+
+### Checkpoints
+
+- [x] **EXP12-1** `ensure_pdf_app()` no longer forces offscreen on Windows; it only falls
+  back on non-Windows where there may be no display. Added `pdf_text_rendering_degraded()`
+  so a degraded QPA can be reported instead of silently shipping pictures of words.
+  Verified by `.tmp/test_headless_export_text.py`: a fresh process with no QPA env and no
+  QGuiApplication now exports on the `windows` platform with real embedded fonts
+  (`HEADLESS_TEXT_OK`).
+- [x] **EXP12-2** `office_converter_status()` added to `attachment_render.py`: registry +
+  PATH probe (no process launch, no network) returning `{engine, libreoffice, word, excel,
+  high_fidelity}`. `_libreoffice_executable()` is now shared with the converter so the note
+  the user reads cannot disagree with what runs.
+- [x] **EXP12-3** Image detection is extension-aware everywhere (`is_image_like`): a .png
+  stored with a generic MIME used to fall out of the figure path in
+  `report_export.py` (6 sites) and `markdown_export.py` (2 sites).
+- [x] **EXP12-4** **Real defect fixed:** confirming the "文件内容呈现" picker wrote a
+  non-image whitelist into `attachment_ref_ids`, and `allows_attachment()` treats a
+  non-empty list as a whitelist for *every* attachment — so every figure vanished from the
+  export. Image ids are now merged back into the selection.
+- [x] **EXP12-5** ExportDialog rebuilt from a 20-row `QFormLayout` into header + grouped
+  `#formCard` sections + pinned fidelity note + `#dialogFooter` (640×720, scrollable):
+  segmented scope picker, 2-column format tiles each carrying a purpose line, content
+  card, refine card. Scope/format state still lives in the original hidden combos, so
+  `open_export_dialog` and `export_options` are untouched.
+- [x] **EXP12-6** Export humanization: live scope summary ("将导出 N 条记录 · start 至 end",
+  plus explicit empty/invalid states); 150 ms debounced recompute; refine buttons carry
+  live counts and disable at zero; custom range seeds from the scope's real first/last
+  record date, once; invalid ranges disable the primary action instead of toasting after
+  the click; date fields are hidden rather than greyed when they cannot do anything;
+  scope changes clear stale per-ref refinement state; `bundle_assets` is markdown-only
+  from construction.
+- [x] **EXP12-7** Fidelity note (`#noteCard[level=ok|warn|info]`) states, before the user
+  commits: in-scope image/PDF/Office counts, which converter will actually run, and
+  whether text will stay selectable. Counting uses a dedicated cheap classifier —
+  `collect_export_attachments` calls `attachment_page_count`, which boots Word/Excel, and
+  must never run on a live UI update.
+- [x] **EXP12-8** Entry-pane filters: status dropdown carries per-status counts computed
+  after search/tag/period and before status; per-filter `×` reset buttons (dropping the
+  date window no longer wipes the search); the count line becomes "shown/total" while
+  filtering; the clear-all tooltip lists every active filter with its resolved value.
+- [x] **EXP12-9** Migration data layer: `export_labpkg(project_ids=[...])` packs several
+  projects (manifest gains `project_count`, `selection_scope="all_projects"`, a `projects`
+  list; single-project manifests keep their old shape). Import partitions records/samples
+  by originating project so an all-projects package restores as separate projects.
+  `merge_labpkg_append` refuses multi-project packages in the data layer and the UI.
+- [x] **EXP12-10** `DataPackageExportDialog` rebuilt around three explicit scope tiles
+  (choose entries / entire project / all projects); the tree only exists for the manual
+  scope; record filters travel **only** with that scope; live "N projects · M entries"
+  summary; entering the manual scope with nothing ticked preselects rather than dead-ending.
+  `export_package` now asks for a `.labpkg` destination (USB stick, share) with extension
+  normalization instead of burying the file in the app's exports folder.
+- [x] **EXP12-11** New `DataPackageImportDialog` replaces the raw manifest dump behind
+  Yes/No/Cancel: manifest fact card in mono, named copy/merge tiles (merge disabled and
+  explained when no project is open or the package is multi-project), and an integrity
+  card stating the SHA-256 check.
+- [x] **EXP12-12** `theme.py`: `ok_bg`/`info_fg`/`info_bg`/`danger_bg` tokens plus QSS for
+  `#dialogTitle`, `#dialogSubtitle`, `#formCard`, `#dialogFooter`, `#segmented`/`#segment`,
+  `#formatTile`, `#tileHint`, `#noteCard[level]`, `#scopeSummary`, `#filterReset`,
+  `QLabel[mono]` and `QTreeWidget`. The tree rules are placed **after** the
+  `QAbstractScrollArea` transparent-background rule — equal selector weight means last one
+  wins, and a transparent tree viewport renders as an unpainted black box.
+  104 i18n keys added in zh **and** en (parity asserted: 396 = 396).
+
+### Verification
+
+- `compileall` clean; `--smoke-test` `SMOKE_OK`; `--ui-smoke-test` exit 0;
+  `scripts/release_security_smoke.py` `RELEASE_SECURITY_OK`; `_qa_dialogs.py` exit 0.
+- `.tmp/test_export_dialog_logic.py` = `EXPORT_DIALOG_OK` (62 assertions × zh/en: scope and
+  format exclusivity, live counts, record-scope date inertness, custom-range seeding,
+  invalid-range gating, empty-scope message, note levels per format and per attachment
+  switch, refine truthfulness, image-whitelist regression, stale-state clearing).
+- `.tmp/test_migration_e2e.py` = `MIGRATION_E2E_OK` (storage A → B byte-identical
+  attachment and preserved filename, all-projects package → fresh storage restoring two
+  separate projects, merge append with unique entry numbers, multi-project merge refused,
+  SHA-256 tamper rejection leaving nothing behind, plus both dialogs' state machines in
+  zh/en).
+- `.tmp/test_export_fidelity.py` on the real `windows` QPA after all edits:
+  `ALL_TEXT_SELECTABLE`, 5 pages, 5 embedded fonts, 1 image XObject.
+- Screenshots: `_qa_shots/export/` — export / migration-export / migration-import dialogs
+  × dark+light × zh+en (12 PNGs), reviewed; date-field greying, buried fidelity note and
+  short migration tree were fixed as a result.
+
+**Not done / next checkpoint:** no PyInstaller rebuild yet (`dist/LabNotebook.exe` is the
+2026-08-17 14:01 binary and predates this work). Increment 11's image annotation feature
+is still absent from this tree — `image_markup.py` exists and is unwired.
+

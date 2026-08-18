@@ -25,6 +25,7 @@ except Exception:  # pragma: no cover - optional dependency fallback
 from .attachment_render import (
     attachment_pdf_path,
     export_attachment_name,
+    is_image_like,
     extract_attachment_text_pages,
     ref_id as attachment_ref_id,
     render_attachment_pages,
@@ -385,10 +386,32 @@ class _ImageSourceParser(html.parser.HTMLParser):
 
 
 def ensure_pdf_app() -> None:
+    """Guarantee a QGuiApplication before Qt's PDF backend runs.
+
+    The QPA platform decides whether the export has selectable text. Under
+    "offscreen", ``QTextDocument.print_()`` paints every glyph as a bitmap
+    instead of embedding font programs: measured on Qt 6.11 the same record
+    exports with 5 embedded fonts and 600 extractable characters natively, but
+    1 font and 91 characters offscreen. The GUI already owns an application
+    object, so this only fires for CLI/headless exports — and there we still
+    want the native platform on Windows, which always has a window station.
+    """
     global _PDF_APP
-    if QGuiApplication.instance() is None:
+    if QGuiApplication.instance() is not None:
+        return
+    if os.name != "nt":
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        _PDF_APP = QGuiApplication(["lab-notebook-export"])
+    _PDF_APP = QGuiApplication(["lab-notebook-export"])
+
+
+def pdf_text_rendering_degraded() -> bool:
+    """True when the running QPA rasterizes text instead of embedding fonts.
+
+    Callers use it to warn *before* an export that the PDF would contain
+    pictures of words rather than copyable text.
+    """
+    app = QGuiApplication.instance()
+    return bool(app) and app.platformName() == "offscreen"
 
 
 def record_meta_html(record, project=None) -> str:
@@ -499,7 +522,7 @@ def _append_pdf_block_attachments_segments(
             continue
         path = storage.data_dir / ref["stored_path"]
         caption = export_attachment_name(ref, options)
-        if (ref["mime_type"] or "").startswith("image/"):
+        if is_image_like(ref, path):
             image_uri = _pdf_image_uri(path, str(ref["id"]))
             if image_uri:
                 images.append((str(ref["id"]), image_uri, figures.caption(caption)))
@@ -581,7 +604,7 @@ def _append_record_blocks_pdf_segments(
                 continue
             path = storage.data_dir / ref["stored_path"]
             caption = export_attachment_name(ref, options)
-            if (ref["mime_type"] or "").startswith("image/"):
+            if is_image_like(ref, path):
                 image_uri = _pdf_image_uri(path, str(ref["id"]))
                 if image_uri:
                     body.extend(render_image_grid_html([(str(ref["id"]), image_uri, figures.caption(caption))], options))
@@ -708,7 +731,7 @@ def render_blocks_html(
                 if ref and options.allows_attachment(str(ref["id"])):
                     path = storage.data_dir / ref["stored_path"]
                     caption = export_attachment_name(ref, options)
-                    if (ref["mime_type"] or "").startswith("image/"):
+                    if is_image_like(ref, path):
                         image_uri = _pdf_image_uri(path, str(ref["id"]))
                         if image_uri:
                             out.extend(render_image_grid_html([(str(ref["id"]), image_uri, figures.caption(caption))], options))
@@ -734,7 +757,7 @@ def render_block_attachments_html(
             continue
         path = storage.data_dir / ref["stored_path"]
         caption = export_attachment_name(ref, options)
-        if (ref["mime_type"] or "").startswith("image/"):
+        if is_image_like(ref, path):
             image_uri = _pdf_image_uri(path, str(ref["id"]))
             if image_uri:
                 images.append((str(ref["id"]), image_uri, figures.caption(caption)))
@@ -922,7 +945,7 @@ def record_to_doc_lines(
             if not options.allows_attachment(str(ref["id"])):
                 continue
             caption = export_attachment_name(ref, options)
-            if (ref["mime_type"] or "").startswith("image/") and path.exists():
+            if is_image_like(ref, path) and path.exists():
                 out.append(("img", str(ref["id"]), str(path), figures.caption(caption)))
             elif attachment_pdf_path(path, ref, options):
                 out.extend(pdf_attachment_doc_lines(ref, path, caption, options))
@@ -983,7 +1006,7 @@ def record_to_doc_lines(
                 if not options.allows_attachment(str(ref["id"])):
                     continue
                 caption = export_attachment_name(ref, options)
-                if (ref["mime_type"] or "").startswith("image/") and path.exists():
+                if is_image_like(ref, path) and path.exists():
                     lines.append(("img", str(ref["id"]), str(path), figures.caption(caption)))
                 elif attachment_pdf_path(path, ref, options):
                     lines.extend(pdf_attachment_doc_lines(ref, path, caption, options))

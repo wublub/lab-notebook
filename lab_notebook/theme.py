@@ -37,6 +37,10 @@ DARK: dict[str, str] = {
     "warn_bg": "#3d3115",
     "warn_fg": "#ffd479",
     "ok_fg": "#7ee0a7",
+    "ok_bg": "#163a28",
+    "info_fg": "#7fb4ff",
+    "info_bg": "#16314f",
+    "danger_bg": "#43201f",
 }
 
 LIGHT: dict[str, str] = {
@@ -58,6 +62,10 @@ LIGHT: dict[str, str] = {
     "warn_bg": "#fff1cf",
     "warn_fg": "#9a6b00",
     "ok_fg": "#1f7a45",
+    "ok_bg": "#dff3e6",
+    "info_fg": "#1f5be0",
+    "info_bg": "#e2ecff",
+    "danger_bg": "#fde3e1",
 }
 
 # Status badge colors as (foreground, background) per theme.
@@ -471,6 +479,96 @@ QPushButton#dashItem {
 QPushButton#dashItem:hover { background: $surface_alt; color: $text; }
 QPushButton#dashItem[overdue="true"] { color: $danger; font-weight: 600; }
 QLabel#overdue { color: $danger; font-weight: 700; }
+
+/* ------------------------------------------------------------------ */
+/* dialog composition: header + grouped form cards + footer            */
+/* Shared by the export, migration and options dialogs so every        */
+/* decision surface reads the same way.                                */
+QLabel#dialogTitle { font-size: ${pt_dialog}pt; font-weight: 700; color: $text; }
+QLabel#dialogSubtitle { color: $text_muted; font-size: ${pt_small}pt; }
+QFrame#formCard {
+    background: $surface; border: 1px solid $border; border-radius: 12px;
+}
+QLabel#formCardTitle {
+    color: $text_muted; font-size: ${pt_small}pt; font-weight: 700;
+}
+QFrame#dialogFooter { background: transparent; border-top: 1px solid $border; }
+QLabel[mono="true"] { font-family: "Cascadia Code", "Consolas", monospace; }
+
+/* segmented control (scope pickers) */
+QFrame#segmented {
+    background: $surface_alt; border: 1px solid $border; border-radius: 10px;
+}
+QPushButton#segment {
+    background: transparent; border: 1px solid transparent; border-radius: 8px;
+    color: $text_muted; padding: 6px 12px; font-weight: 600;
+}
+QPushButton#segment:hover { background: $elevated; color: $text; }
+QPushButton#segment:checked {
+    background: $surface; color: $text; border: 1px solid $border_strong;
+}
+QPushButton#segment:disabled { color: $text_faint; }
+
+/* choice tiles (format / scope / import mode) */
+QPushButton#formatTile {
+    text-align: left; background: $field; color: $text;
+    border: 1px solid $border; border-radius: 10px;
+    padding: 10px 12px; font-weight: 600;
+}
+QPushButton#formatTile:hover { background: $elevated; border: 1px solid $border_strong; }
+QPushButton#formatTile:checked { background: $selection; border: 1px solid $accent; }
+QPushButton#formatTile:disabled { background: $surface_alt; color: $text_faint; }
+QLabel#tileHint { color: $text_muted; font-size: ${pt_small}pt; }
+QLabel#tileHint[muted="true"] { color: $text_faint; }
+
+/* note card — states an outcome before the user commits */
+QFrame#noteCard {
+    background: $surface_alt; border: 1px solid $border; border-radius: 10px;
+}
+QFrame#noteCard[level="ok"] { background: $ok_bg; border: 1px solid $ok_fg; }
+QFrame#noteCard[level="warn"] { background: $warn_bg; border: 1px solid $warn_fg; }
+QFrame#noteCard[level="info"] { background: $info_bg; border: 1px solid $info_fg; }
+QLabel#noteText { color: $text; }
+QFrame#noteCard[level="ok"] > QLabel#noteText { color: $ok_fg; }
+QFrame#noteCard[level="warn"] > QLabel#noteText { color: $warn_fg; }
+QFrame#noteCard[level="info"] > QLabel#noteText { color: $info_fg; }
+
+/* per-filter reset affordance */
+QToolButton#filterReset {
+    background: transparent; border: none; color: $text_faint;
+    padding: 0 4px; border-radius: 6px; font-weight: 700;
+}
+QToolButton#filterReset:hover { background: $surface_alt; color: $text; }
+
+/* summary line under a scope picker */
+QLabel#scopeSummary { color: $text_muted; font-size: ${pt_small}pt; }
+QLabel#scopeSummary[level="warn"] { color: $warn_fg; font-weight: 600; }
+
+/* trees (migration picker).                                           */
+/* Must come AFTER the QAbstractScrollArea rule above: QTreeWidget is  */
+/* an QAbstractScrollArea, equal selector weight means last one wins,  */
+/* and a transparent viewport renders as an unpainted black box.       */
+QTreeWidget, QTreeView {
+    background: $field; color: $text;
+    border: 1px solid $border; border-radius: 8px; outline: 0;
+}
+QTreeWidget::viewport, QTreeView::viewport { background: $field; }
+QTreeWidget::item, QTreeView::item {
+    color: $text; padding: 5px 4px; border-radius: 6px;
+}
+QTreeWidget::item:hover, QTreeView::item:hover { background: $surface_alt; }
+QTreeWidget::item:selected, QTreeView::item:selected { background: $selection; color: $text; }
+QTreeWidget::indicator, QTreeView::indicator {
+    width: 15px; height: 15px; border: 1px solid $border_strong;
+    border-radius: 4px; background: $field;
+}
+QTreeWidget::indicator:hover, QTreeView::indicator:hover { border: 1px solid $accent; }
+QTreeWidget::indicator:checked, QTreeView::indicator:checked {
+    background: $accent; border: 1px solid $accent; image: url($check);
+}
+QTreeWidget::indicator:indeterminate, QTreeView::indicator:indeterminate {
+    background: $selection; border: 1px solid $accent;
+}
 """
 )
 
@@ -494,6 +592,7 @@ def stylesheet(theme: str, base_pt: int = 10) -> str:
             "pt_month": str(base_pt + 4),
             "pt_display": str(base_pt + 7),
             "pt_title": str(base_pt + 6),
+            "pt_dialog": str(base_pt + 4),
         }
     )
     return _QSS.substitute(values)
